@@ -115,7 +115,7 @@ The `probe` endpoint accepts the following query parameters:
 | `time`                  | The time value/slice to probe.                                                                            |    ✓     | `None`        |
 | `interp_time` | Whether to interpolate values on time dimension (linearly, unless `interp_vars_method` is given) or to get the closest time step. Shortcut to `interp_vars=YOUR_TIME_VARIABLE` | ✓ | `False` |
 | `interp_spatial` | Whether to interpolate spatially: `true` = interpolate (`linear` unless `interp_spatial_method` is given), `false` = strict mode (no interpolation; for probes on point lists, the probe must match one of the points, see [Strict mode](#strict-mode-point-lists)), not set = `nearest` | ✓ | `None` |
-| `interp_spatial_method` | The method to use for spatial interpolation (Supported: `nearest`, `linear`, `cubic`, `idw`, `rbf`, `polar_bilinear`, see [Polar grids](#probe-spatial-interpolation-polar-grids)). Takes precedence over `interp_spatial` | ✓ | `linear` with `interp_spatial=true`, else `nearest` |
+| `interp_spatial_method` | The method to use for spatial interpolation (Supported: `nearest`, `linear`, `barycentric`, `cubic`, `idw`, `rbf`, `polar_bilinear`, see [Linear interpolation on structured grids](#probe-spatial-interpolation-linear-interpolation-on-structured-grids) and [Polar grids](#probe-spatial-interpolation-polar-grids)). Takes precedence over `interp_spatial` | ✓ | `linear` with `interp_spatial=true`, else `nearest` |
 | `interp_spatial_params` | Parameters for spatial interpolation (e.g. `padding:1.0`)                                                 |    ✓     | `padding:1.0` |
 | `interp_vars`           | Variables to interpolate during probe                                                                     |    ✓     | `[]`          |
 | `interp_vars_method` | Method for variable/time interpolation. Overrides the default method (see [Interpolation defaults](#interpolation-defaults-and-precedence)) | ✓ | `linear` with `interp_time`/`interp_vars`, else `nearest` |
@@ -141,7 +141,7 @@ The `probes` endpoint accepts the following query parameters:
 | `time`                  | The time value/slice to probe.                                                                            |    ✓     | `None`        |
 | `interp_time` | Whether to interpolate values on time dimension (linearly, unless `interp_vars_method` is given) or to get the closest time step. Shortcut to `interp_vars=YOUR_TIME_VARIABLE` | ✓ | `False` |
 | `interp_spatial` | Whether to interpolate spatially: `true` = interpolate (`linear` unless `interp_spatial_method` is given), `false` = strict mode (no interpolation; for probes on point lists, the probe must match one of the points, see [Strict mode](#strict-mode-point-lists)), not set = `nearest` | ✓ | `None` |
-| `interp_spatial_method` | The method to use for spatial interpolation (Supported: `nearest`, `linear`, `cubic`, `idw`, `rbf`, `polar_bilinear`, see [Polar grids](#probe-spatial-interpolation-polar-grids)). Takes precedence over `interp_spatial` | ✓ | `linear` with `interp_spatial=true`, else `nearest` |
+| `interp_spatial_method` | The method to use for spatial interpolation (Supported: `nearest`, `linear`, `barycentric`, `cubic`, `idw`, `rbf`, `polar_bilinear`, see [Linear interpolation on structured grids](#probe-spatial-interpolation-linear-interpolation-on-structured-grids) and [Polar grids](#probe-spatial-interpolation-polar-grids)). Takes precedence over `interp_spatial` | ✓ | `linear` with `interp_spatial=true`, else `nearest` |
 | `interp_spatial_params` | Parameters for spatial interpolation (e.g. `padding:1.0`)                                                 |    ✓     | `padding:1.0` |
 | `interp_vars`           | Variables to interpolate during probe                                                                     |    ✓     | `[]`          |
 | `interp_vars_method` | Method for variable/time interpolation. Overrides the default method (see [Interpolation defaults](#interpolation-defaults-and-precedence)) | ✓ | `linear` with `interp_time`/`interp_vars`, else `nearest` |
@@ -303,7 +303,7 @@ Interpolation is applied in four different scenarios:
      - *1D Level Variables*: Falls back to Xarray interpolation. Ensure `interp_spatial_method` is among the supported methods listed in Scenario 1.
      - *Multi-dimensional Level Variables*: Currently restricted to `linear` or `nearest` methods.
 4. **Point Probing**: Used by the `probe` endpoint to retrieve values over time.
-   - *Supported methods*: `nearest`, `IDW` (Inverse Distance Weighting, used for any other method on irregular grids) and, on polar grids, `polar_bilinear` (see [Polar grids](#probe-spatial-interpolation-polar-grids)).
+   - *Supported methods*: `nearest`, `linear` (on structured irregular grids, bilinear between the 4 corners of the grid cell, as on regular grids, see [Linear interpolation on structured grids](#probe-spatial-interpolation-linear-interpolation-on-structured-grids)), `barycentric` (on structured irregular grids, in the triangles of the grid), `IDW` (Inverse Distance Weighting, used for any other method on irregular grids, and for `linear` on point lists or with levels defined on the grid nodes) and, on polar grids, `polar_bilinear` (see [Polar grids](#probe-spatial-interpolation-polar-grids)).
    - *Parameters*:
      - `k`: Number of nearest neighbors to use (k-nearest-neighbors selection). **Default strategy** when neither `k` nor `radius` is given.
      - `radius`: Maximum search radius for neighbors (radius-based selection). Only used when explicitly given; ignored if `k` is also given.
@@ -317,7 +317,7 @@ The `probe`/`probes` endpoints pick a different spatial interpolation strategy d
 | Grid case                                                    | Horizontal resolution                                                                                        | Level resolution                                                                                                                                                                            | KD-tree? | Relevant `interp_spatial_params`       |
 | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------: | ---------------------------------------- |
 | **Regular grid** (1D `lon`/`lat` axes)                        | Direct axis-wise selection/interpolation (`nearest` or `linear`) along the `lon`/`lat` axes, independently.      | Same: direct axis-wise selection/interpolation along the `level` axis, independently of `lon`/`lat`.                                                                                          |    No    | *(none — IDW params don't apply)*        |
-| **Irregular horizontal grid + regular (1D) level**             | IDW over a KD-tree built from the horizontal points only.                                                       | Resolved separately: linear/nearest interpolation along the shared `level` axis (like the regular grid case), applied per neighbor, independently of the horizontal IDW weights.              |  Yes (2D)  | `k` / `radius`, `power`                  |
+| **Irregular horizontal grid + regular (1D) level**             | IDW over a KD-tree built from the horizontal points only. With `linear` on a structured grid (2D `lon`/`lat` arrays): bilinear weights of the 4 corners of the grid cell containing the probe; with `barycentric`: barycentric weights in the triangle of the grid containing it. | Resolved separately: linear/nearest interpolation along the shared `level` axis (like the regular grid case), applied per neighbor, independently of the horizontal IDW weights.              |  Yes (2D)  | `k` / `radius`, `power` (IDW only)       |
 | **Irregular horizontal grid + irregular (multi-dim) level**    | IDW over a KD-tree built jointly from horizontal *and* level coordinates.                                        | Resolved jointly with the horizontal position: there is no shared level axis to interpolate along separately, since each grid point carries its own level value.                              |  Yes (4D)  | `k` / `radius`, `power`, `level_scale`   |
 
 > [!TIP]
@@ -338,6 +338,19 @@ For the two irregular-grid cases, a few implementation details worth knowing:
 - **Boundaries**: probes beyond the last gate, or outside the sector of a non full circle grid, are outside the grid (`LOCATION_OUT_OF_BOUNDS`). Probes closer to the center than the first gate are interpolated between the two surrounding beams, at the first gate.
 - **Limitations**: levels defined on the grid nodes (multi-dimensional level variable) and polar grids with several horizontal grids (e.g. several radar elevations) are not supported.
 
+### Probe Spatial Interpolation: Linear interpolation on structured grids
+
+On structured irregular grids (curvilinear or radial grids, whose `lon`/`lat` are 2D arrays), `interp_spatial_method=linear` (and `interp_spatial=true`) interpolates the probes bilinearly between the 4 corners of the grid cell containing them, as on regular grids:
+
+- **Interpolation**: the position `(s, t)` of the probe in its cell is found by inverting the bilinear mapping of the cell; its corners are weighted `(1-s)(1-t)`, `s(1-t)`, `st` and `(1-s)t`. The value equals the node values on the nodes, varies linearly along the cell edges, and reproduces fields varying linearly in space.
+- **Geometry**: the cell is mapped to the plane tangent to the probe (gnomonic projection of the unit sphere, where the cell edges are straight lines), so that the interpolation is continuous from a cell to the next one, across the antimeridian or near the poles too. Full circle radial grids are interpolated across their seam.
+- **Missing values**: missing (`NaN`) nodes are ignored, the weights of the others being renormalized.
+- **Boundaries**: probes outside the cells of the grid (beyond its edges, in its holes, or in the empty disk around the center of a radial grid) are outside the grid (`LOCATION_OUT_OF_BOUNDS`). With data on cells (`mesh_data_on_cells`), the interpolation cells join the cell centers: the outer half cells are outside, as for interpolation on regular grids.
+- **Fallback to IDW**: on point lists (no cells) and with levels defined on the grid nodes (multi-dimensional level variable), `linear` still uses IDW.
+- **Radial grids**: on polar grids, `linear` is close to `polar_bilinear` but not equal: its cells have straight edges, while `polar_bilinear` interpolates along the range and azimuth of the beams.
+
+`interp_spatial_method=barycentric` interpolates the probes in the triangles of the grid instead: every cell `(j, i)` is split in 2 triangles along its `(j, i)`-`(j+1, i+1)` diagonal, as in the meshes returned by the `mesh` endpoint, and the value of a probe is the barycentric combination of the 3 nodes of its triangle (piecewise linear interpolation). It matches what the meshes display, but depends on the diagonal: where the field varies strongly from a node to the next (e.g. at the center of a cell whose diagonal corners have the same value), it differs from `linear`. Geometry, missing values, boundaries and data on cells are handled as for `linear`. It is only available on the `probe`/`probes` endpoints, for structured irregular grids without levels defined on the grid nodes (`BAD_SELECTION` otherwise).
+
 ### Interpolation defaults and precedence
 
 Interpolation can be requested either with a boolean or with an explicit method. An explicit method always takes precedence:
@@ -348,7 +361,7 @@ Interpolation can be requested either with a boolean or with an explicit method.
 | `interp_time=true` and/or `interp_vars=...`, no `interp_vars_method` | `linear` |
 | none of them | `nearest` (closest time step / coordinate value) |
 | `interp_spatial_method=...` | that method |
-| `interp_spatial=true`, no `interp_spatial_method` | `linear` (on irregular grids, any method other than `nearest` uses IDW for probes) |
+| `interp_spatial=true`, no `interp_spatial_method` | `linear` (for probes on structured irregular grids: bilinear in the grid cells, see [Linear interpolation on structured grids](#probe-spatial-interpolation-linear-interpolation-on-structured-grids); on irregular grids, any other method but `nearest`, `barycentric` and `polar_bilinear` uses IDW) |
 | `interp_spatial=false`, or no `interp_spatial` | `nearest` |
 
 When the time is not interpolated, probes report the dataset time steps actually used, not the requested times.

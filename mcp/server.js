@@ -315,8 +315,8 @@ export function buildServer (options = {}) {
         'quintic', 'polynomial', 'pchip', 'barycentric', 'krogh', 'akima', 'makima'
       ]).optional().describe('Variable interpolation method.'),
       interp_vars_params: z.string().optional().describe('Variable interpolation extra params.'),
-      interp_spatial_method: z.enum(['nearest', 'linear', 'cubic', 'idw', 'rbf', 'polar_bilinear']).optional().describe(
-        'Spatial interpolation method used to compute the value at the exact probe location.'
+      interp_spatial_method: z.enum(['nearest', 'linear', 'barycentric', 'cubic', 'idw', 'rbf', 'polar_bilinear']).optional().describe(
+        'Spatial interpolation method used to compute the value at the exact probe location. On structured irregular grids, linear is bilinear between the 4 corners of the grid cell (as on regular grids) and barycentric interpolates in the triangles of the grid; other methods but nearest and polar_bilinear use IDW.'
       ),
       interp_spatial_params: z.string().optional().describe('Spatial interpolation extra params.'),
       as_dims: z.string().optional().describe('Comma-separated dimension variable names.')
@@ -371,8 +371,8 @@ export function buildServer (options = {}) {
         'quintic', 'polynomial', 'pchip', 'barycentric', 'krogh', 'akima', 'makima'
       ]).optional().describe('Variable interpolation method.'),
       interp_vars_params: z.string().optional().describe('Variable interpolation extra params.'),
-      interp_spatial_method: z.enum(['nearest', 'linear', 'cubic', 'idw', 'rbf', 'polar_bilinear']).optional().describe(
-        'Spatial interpolation method.'
+      interp_spatial_method: z.enum(['nearest', 'linear', 'barycentric', 'cubic', 'idw', 'rbf', 'polar_bilinear']).optional().describe(
+        'Spatial interpolation method. On structured irregular grids, linear is bilinear between the 4 corners of the grid cell (as on regular grids) and barycentric interpolates in the triangles of the grid; other methods but nearest and polar_bilinear use IDW.'
       ),
       interp_spatial_params: z.string().optional().describe('Spatial interpolation extra params.'),
       as_dims: z.string().optional().describe('Comma-separated dimension variable names.')

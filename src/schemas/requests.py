@@ -154,15 +154,20 @@ class SpatialInterpolationParams:
         ),
     )
     interp_spatial_method: (
-        Literal["nearest", "linear", "cubic", "idw", "rbf", "polar_bilinear"] | None
+        Literal["nearest", "linear", "barycentric", "cubic", "idw", "rbf", "polar_bilinear"] | None
     ) = Query(
         None,
         description=(
             "The method to use for spatial interpolation. Takes precedence over"
             " `interp_spatial`. Defaults to 'linear' with `interp_spatial=true`,"
-            " and to 'nearest' otherwise. 'polar_bilinear' (bilinear interpolation"
-            " in polar coordinates) is only available on the probe endpoints, for"
-            " polar grids detected by the conversion tool."
+            " and to 'nearest' otherwise. For probes, 'linear' is bilinear between"
+            " the 4 corners of the grid cell, on regular and structured irregular"
+            " grids alike. 'barycentric' interpolates in the triangles of structured"
+            " irregular grids (each cell split along its (j, i)-(j+1, i+1) diagonal,"
+            " as in the meshes). On irregular grids, other methods but 'nearest' and"
+            " 'polar_bilinear' use IDW. 'barycentric' and 'polar_bilinear' (bilinear"
+            " interpolation in polar coordinates, for polar grids detected by the"
+            " conversion tool) are only available on the probe endpoints."
         ),
     )
     interp_spatial_params: str = Query(

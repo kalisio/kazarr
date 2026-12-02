@@ -1,5 +1,6 @@
 import hashlib
 import os
+from dataclasses import dataclass
 
 import numpy as np
 from loguru import logger as log
@@ -298,14 +299,103 @@ class StructuredGridGeometry:
         for window in (1, 2):
             if todo.size == 0:
                 break
-            hit = self._contains_in_window(
+            cells = self._cells_in_window(
                 query_xyz[todo], tuple(p[todo] for p in prefix), j0[todo], i0[todo], window
             )
+            hit = np.any(cells.hit, axis=1)
             inside[todo[hit]] = True
             todo = todo[~hit]
         return inside
 
-    def _contains_in_window(self, q, prefix, j0, i0, window):
+    def locate_triangles(
+        self,
+        query_xyz: np.ndarray,
+        nearest_flat_idx: np.ndarray,
+        nearest_dist: np.ndarray | None = None,
+    ) -> "CellStencil":
+        """Locate the probes in the triangles of the grid, for barycentric
+        interpolation: every cell (j, i) is split along its (j, i)-(j+1, i+1)
+        diagonal, as done by pyvista (`StructuredGrid.triangulate`) for the
+        meshes returned by the API. Only for data on the grid nodes.
+
+        Same arguments as `contains`. The barycentric weights are computed in
+        the gnomonic projection tangent to each probe: the cell edges
+        (great circles) are straight lines there, so that the interpolation is
+        continuous across the edges.
+        """
+        return self._locate_in_cells(query_xyz, nearest_flat_idx, nearest_dist, _triangle_weights, 3)
+
+    def locate_bilinear(
+        self,
+        query_xyz: np.ndarray,
+        nearest_flat_idx: np.ndarray,
+        nearest_dist: np.ndarray | None = None,
+    ) -> "CellStencil":
+        """Locate the probes in the cells of the grid, for bilinear
+        interpolation between the 4 corners of each cell. Only for data on the
+        grid nodes.
+
+        Same arguments as `contains`. The position (s, t) of each probe in its
+        cell is found by inverting the bilinear mapping of the cell, in the
+        gnomonic projection tangent to the probe (see `locate_triangles`).
+        """
+        return self._locate_in_cells(query_xyz, nearest_flat_idx, nearest_dist, _bilinear_weights, 4)
+
+    def _locate_in_cells(self, query_xyz, nearest_flat_idx, nearest_dist, cell_weights, k) -> "CellStencil":
+        """Cell containing each probe, and the weights of k of its corners
+        given by `cell_weights(u, v)`: (N, 4) gnomonic coordinates of the cell
+        corners -> corner positions (N, k) and their weights (N, k)."""
+        if self.data_on_cells:
+            raise ValueError("Cell interpolation is only defined between the grid nodes")
+        query_xyz = np.asarray(query_xyz, dtype=float).reshape(-1, 3)
+        n = len(query_xyz)
+        nearest = np.unravel_index(np.asarray(nearest_flat_idx).ravel(), self.node_shape)
+        prefix = nearest[:-2]
+        j0 = np.mod(nearest[-2], self.nodes_j)
+        i0 = np.mod(nearest[-1], self.nodes_i)
+
+        node_j = np.zeros((n, k), dtype=int)
+        node_i = np.zeros((n, k), dtype=int)
+        weights = np.zeros((n, k))
+        weights[:, 0] = 1.0  # placeholder for probes outside the grid
+        inside = np.zeros(n, dtype=bool)
+        if nearest_dist is not None:
+            reach = self.max_cell_diameter * (1.0 + 1e-6)
+            todo = np.flatnonzero(~(np.asarray(nearest_dist).ravel() > reach))
+        else:
+            todo = np.arange(n)
+        for window in (1, 2):
+            if todo.size == 0:
+                break
+            cells = self._cells_in_window(
+                query_xyz[todo], tuple(p[todo] for p in prefix), j0[todo], i0[todo], window
+            )
+            hit = np.any(cells.hit, axis=1)
+            rows = np.flatnonzero(hit)
+            if rows.size:
+                # Any cell containing the probe will do (a probe on an edge
+                # gets the same value from both sides).
+                c = np.argmax(cells.hit[rows], axis=1)
+                corner_j = np.stack(
+                    [cells.cj[rows, c], cells.cj[rows, c], cells.cj1[rows, c], cells.cj1[rows, c]],
+                    axis=1,
+                )
+                corner_i = np.stack(
+                    [cells.ci[rows, c], cells.ci1[rows, c], cells.ci1[rows, c], cells.ci[rows, c]],
+                    axis=1,
+                )
+                pos, w = cell_weights(cells.u[rows, c], cells.v[rows, c])
+                targets = todo[rows]
+                node_j[targets] = np.take_along_axis(corner_j, pos, axis=1)
+                node_i[targets] = np.take_along_axis(corner_i, pos, axis=1)
+                weights[targets] = w
+                inside[targets] = True
+            todo = todo[~hit]
+
+        indices = tuple(np.broadcast_to(p[:, None], (n, k)).copy() for p in prefix)
+        return CellStencil(indices=(*indices, node_j, node_i), weights=weights, outside=~inside)
+
+    def _cells_in_window(self, q, prefix, j0, i0, window) -> "_CandidateCells":
         offsets = self._candidate_offsets(window)
         dj, di = np.meshgrid(offsets, offsets, indexing="ij")
         dj, di = dj.ravel(), di.ravel()  # (C,)
@@ -369,7 +459,128 @@ class StructuredGridGeometry:
         dist2 = (u_a + t * eu) ** 2 + (v_a + t * ev) ** 2
         on_edge = np.any(dist2 <= self.edge_tolerance**2, axis=2)
 
-        return np.any(valid & (in_quad | on_edge), axis=1)
+        return _CandidateCells(
+            hit=valid & (in_quad | on_edge), cj=cj, ci=ci, cj1=cj1, ci1=ci1, u=u, v=v
+        )
+
+
+@dataclass
+class _CandidateCells:
+    """Cells tested around each probe, shape (N, C) (the 4 corners of each
+    cell are in the last axis of `u` / `v`, its gnomonic coordinates)."""
+
+    hit: np.ndarray
+    cj: np.ndarray
+    ci: np.ndarray
+    cj1: np.ndarray
+    ci1: np.ndarray
+    u: np.ndarray
+    v: np.ndarray
+
+
+@dataclass
+class CellStencil:
+    """Nodes of the grid cell containing each probe and their weights, for
+    barycentric (the 3 corners of a triangle of the cell) or bilinear (the 4
+    corners of the cell) interpolation."""
+
+    # Node indices of the K corners, one (N, K) array per dimension of the
+    # lon/lat arrays (leading dimensions, then J and I)
+    indices: tuple[np.ndarray, ...]
+    # Weights of these corners, shape (N, K), summing to 1
+    weights: np.ndarray
+    # Probes outside the grid (their indices and weights are placeholders)
+    outside: np.ndarray
+
+
+# Corners of the 2 triangles of a cell, split along its (j, i)-(j+1, i+1)
+# diagonal. Cell corners are ordered (j, i), (j, i+1), (j+1, i+1), (j+1, i).
+_CELL_TRIANGLES = np.array([[0, 3, 2], [0, 2, 1]])
+
+
+def _triangle_weights(u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Barycentric weights of the origin (the probe) in the triangle of each
+    cell containing it.
+
+    u, v: (N, 4) gnomonic coordinates of the cell corners. Returns the corner
+    positions (N, 3) of the triangle and their weights (N, 3).
+    """
+    p = np.stack([u, v], axis=-1)[:, _CELL_TRIANGLES]  # (N, 2, 3, 2)
+    a, b, c = p[..., 0, :], p[..., 1, :], p[..., 2, :]
+    ab, ac = b - a, c - a
+    det = ab[..., 0] * ac[..., 1] - ab[..., 1] * ac[..., 0]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        # origin = a + wb * ab + wc * ac
+        wb = (-a[..., 0] * ac[..., 1] + a[..., 1] * ac[..., 0]) / det
+        wc = (-ab[..., 0] * a[..., 1] + ab[..., 1] * a[..., 0]) / det
+    w = np.stack([1.0 - wb - wc, wb, wc], axis=-1)  # (N, 2, 3)
+    # The probe is in the triangle whose smallest weight is the largest (>= 0
+    # but for rounding, or for a probe on an edge, given the edge tolerance of
+    # the cell test, or in a non convex cell).
+    score = np.where(np.isfinite(det) & (det != 0), np.min(w, axis=-1), -np.inf)
+    best = np.argmax(score, axis=1)
+    w = np.clip(w[np.arange(len(w)), best], 0.0, None)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        w /= np.sum(w, axis=1, keepdims=True)
+    # Degenerate cell (both triangles flat): value of its first corner
+    degenerate = ~np.all(np.isfinite(w), axis=1)
+    w[degenerate] = [1.0, 0.0, 0.0]
+    return _CELL_TRIANGLES[best], w
+
+
+def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+
+def _bilinear_weights(u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Bilinear weights of the origin (the probe) in each cell containing it.
+
+    u, v: (N, 4) gnomonic coordinates of the cell corners, ordered (j, i),
+    (j, i+1), (j+1, i+1), (j+1, i). Returns the corner positions (N, 4) and
+    their weights (N, 4).
+
+    The cell is P(s, t) = c0 + s (c1 - c0) + t (c3 - c0) + s t (c0 - c1 + c2 - c3),
+    s along i and t along j. P(s, t) = 0 gives a quadratic equation in s
+    (crossing the equation with c3 - c0 + s (c0 - c1 + c2 - c3) cancels t).
+    """
+    c = np.stack([u, v], axis=-1)  # (N, 4, 2)
+    a = c[:, 0]
+    b = c[:, 1] - c[:, 0]
+    e = c[:, 3] - c[:, 0]
+    d = c[:, 0] - c[:, 1] + c[:, 2] - c[:, 3]
+    qa = _cross(b, d)
+    qb = _cross(a, d) + _cross(b, e)
+    qc = _cross(a, e)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        # Numerically stable roots, also right for a parallelogram (qa = 0):
+        # q / qa is then infinite and qc / q the root of the linear equation.
+        disc = np.sqrt(np.maximum(qb * qb - 4.0 * qa * qc, 0.0))
+        q = -0.5 * (qb + np.where(qb >= 0, disc, -disc))
+        roots = np.stack([qc / q, q / qa], axis=-1)  # (N, 2)
+        # t from P(s, t) = 0, by least squares along c3 - c0 + s d
+        along = e[:, None, :] + roots[..., None] * d[:, None, :]  # (N, 2, 2)
+        rest = a[:, None, :] + roots[..., None] * b[:, None, :]
+        t = -np.sum(rest * along, axis=-1) / np.sum(along * along, axis=-1)
+        # Root in the cell (up to rounding, or to the edge tolerance of the
+        # cell test): the one closest to the unit square
+        overshoot = np.maximum.reduce(
+            [np.zeros_like(t), -roots, roots - 1.0, -t, t - 1.0]
+        )
+    overshoot = np.where(np.isfinite(roots) & np.isfinite(t), overshoot, np.inf)
+    best = np.argmin(overshoot, axis=1)
+    rows = np.arange(len(best))
+    s = np.clip(roots[rows, best], 0.0, 1.0)
+    t = np.clip(t[rows, best], 0.0, 1.0)
+    w = np.stack([(1 - s) * (1 - t), s * (1 - t), s * t, (1 - s) * t], axis=-1)
+
+    # Degenerate cells (no finite root): weights of the triangles
+    failed = ~np.isfinite(overshoot[rows, best]) | ~np.all(np.isfinite(w), axis=1)
+    if failed.any():
+        tri, tw = _triangle_weights(u[failed], v[failed])
+        sub = np.zeros((int(failed.sum()), 4))
+        np.put_along_axis(sub, tri, tw, axis=1)
+        w[failed] = sub
+    return np.broadcast_to(np.arange(4), w.shape).copy(), w
 
 
 def get_cached_structured_grid_geometry(

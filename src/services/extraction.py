@@ -52,6 +52,10 @@ LEVEL_VARIABLE_KEY = "variables.level"
 DEFAULT_STRICT_MATCH_TOLERANCE = 1e-5
 
 
+# Interpolation in the triangles of structured irregular grids (probes only)
+BARYCENTRIC_METHOD = "barycentric"
+
+
 def _prepare_time_reduce(
     dataset,
     time_var,
@@ -272,9 +276,9 @@ def extract(
     interp_vars_method = config.interpolation.vars.method
     interp_vars_params = config.interpolation.vars.params or {}
     interp_spatial_method = config.interpolation.spatial.method
-    if interp_spatial_method == POLAR_BILINEAR_METHOD:
+    if interp_spatial_method in (POLAR_BILINEAR_METHOD, BARYCENTRIC_METHOD):
         raise exceptions.BadSelection(
-            f"Spatial interpolation '{POLAR_BILINEAR_METHOD}' is only supported by the probe endpoints."
+            f"Spatial interpolation '{interp_spatial_method}' is only supported by the probe endpoints."
         )
     interp_spatial_params = config.interpolation.spatial.params or {}
     index_padding = interp_spatial_params.pop("index_padding", 2)
@@ -1244,6 +1248,22 @@ def probe(
         and longitudes.ndim == 1
         and longitudes.dims == latitudes.dims
     )
+    # Linear and barycentric interpolation on structured irregular grids,
+    # between the grid nodes: bilinear in the cells of the grid for linear
+    # (as on regular grids), in its triangles (each cell split in 2, as in the
+    # meshes) for barycentric. Levels defined on the grid nodes (irregular
+    # levels) have no such cells: linear uses IDW there.
+    use_cells = (
+        interp_spatial_method in ("linear", BARYCENTRIC_METHOD)
+        and is_structured_irregular_grid
+        and not (with_level and not has_regular_level)
+    )
+    if interp_spatial_method == BARYCENTRIC_METHOD and not use_cells:
+        raise exceptions.BadSelection(
+            f"Spatial interpolation '{BARYCENTRIC_METHOD}' is only available for "
+            "structured irregular grids (2D lon/lat arrays), without levels "
+            "defined on the grid nodes."
+        )
     # Strict mode (`interp_spatial=false`, nearest) on point lists, see below
     is_strict_point_list = config.interpolation.spatial.strict and is_point_list
 
@@ -1265,7 +1285,26 @@ def probe(
         nearest_dist = np.atleast_1d(nearest_dist)
         nearest_idx = np.atleast_1d(nearest_idx)
 
-    if is_structured_irregular_grid and target_pts:
+    cell_stencil = None
+    if use_cells and target_pts:
+        # The cells join the nodes holding the data: with data on cells, the
+        # half cell margin around the cell centers is outside (as for
+        # interpolation on regular grids).
+        step_logger.step_start("Locate probes in the grid cells")
+        geometry = get_cached_structured_grid_geometry(
+            lon_values,
+            lat_values,
+            dataset_id=dataset_id,
+            coord_vars=(lon_var, lat_var),
+        )
+        locate = (
+            geometry.locate_triangles
+            if interp_spatial_method == BARYCENTRIC_METHOD
+            else geometry.locate_bilinear
+        )
+        cell_stencil = locate(np.array(target_pts)[:, :3], nearest_idx, nearest_dist)
+        outside_mask = cell_stencil.outside.copy()
+    elif is_structured_irregular_grid and target_pts:
         step_logger.step_start("Check probes against grid extent")
         geometry = get_cached_structured_grid_geometry(
             lon_values,
@@ -1383,6 +1422,19 @@ def probe(
             points_data[i]["spatial_indexers"] = indexers
             points_data[i]["weights_da"] = xr.DataArray(
                 polar_stencil.weights[i], dims=["neighbor"]
+            )
+    elif cell_stencil is not None:
+        # The corners of the cell (linear) or of the triangle (barycentric) act
+        # as the neighbors of IDW, with their interpolation weights.
+        for i in range(len(points_data)):
+            points_data[i]["spatial_indexers"] = {
+                dim: xr.DataArray(dim_indices[i], dims=["neighbor"])
+                for dim, dim_indices in zip(
+                    longitudes.dims, cell_stencil.indices, strict=True
+                )
+            }
+            points_data[i]["weights_da"] = xr.DataArray(
+                cell_stencil.weights[i], dims=["neighbor"]
             )
     # Query all target points at once instead of in a Python loop for massive speedups.
     elif not is_regular_grid and target_pts:
@@ -1720,8 +1772,17 @@ def probe(
             base_fixed_dims = {
                 k: v for k, v in batch_fixed_dims.items() if k not in longitudes.dims
             }
-            filtered_da = sel(
-                dataset,
+            # The neighbor nodes of every probe are selected first, so that
+            # the other coordinates (e.g. the level or the time) are only
+            # interpolated at these nodes, not over the whole grid for every
+            # probe. Only the variables used by the selection are kept.
+            used_vars = [var] + [
+                k
+                for k in (*batch_fixed_coords, *interp_vars_pt)
+                if k in dataset.data_vars and k != var
+            ]
+            neighbor_data = sel(
+                dataset[list(dict.fromkeys(used_vars))].isel(**batch_spatial_indexers),
                 var,
                 batch_fixed_coords,
                 base_fixed_dims,
@@ -1730,7 +1791,6 @@ def probe(
                 interp_methods=interp_methods,
                 interp_config=interp_vars_params,
             )
-            neighbor_data = filtered_da.isel(**batch_spatial_indexers)
             all_nan_mask = neighbor_data.isnull().all(dim="neighbor")
             interpolated_values = (neighbor_data * batch_weights_da).sum(dim="neighbor")
             # Missing (NaN) neighbors are skipped by the sum: the weights of
