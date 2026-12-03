@@ -12,6 +12,30 @@ from src.exceptions import (
     PointTimesDoNotSupportTimeRanges,
 )
 
+# Methods of the interpolation of variables (time, level...), by xarray
+VarsInterpolationMethod = Literal[
+    "linear",
+    "nearest",
+    "zero",
+    "slinear",
+    "quadratic",
+    "cubic",
+    "quintic",
+    "polynomial",
+    "pchip",
+    "barycentric",
+    "krogh",
+    "akima",
+    "makima",
+]
+
+
+# Methods of the spatial interpolation. The methods available on a dataset
+# depend on its grid and on the operation (see src/processing/capabilities.py).
+SpatialInterpolationMethod = Literal[
+    "nearest", "linear", "barycentric", "cubic", "idw", "rbf", "polar_bilinear"
+]
+
 
 @dataclass
 class BaseParams:
@@ -25,21 +49,7 @@ class BaseParams:
         [],
         description="List of variables to interpolate",
     )
-    interp_vars_method: Literal[
-        "linear",
-        "nearest",
-        "zero",
-        "slinear",
-        "quadratic",
-        "cubic",
-        "quintic",
-        "polynomial",
-        "pchip",
-        "barycentric",
-        "krogh",
-        "akima",
-        "makima",
-    ] | None = Query(
+    interp_vars_method: VarsInterpolationMethod | None = Query(  # noqa: RUF009 - Literal alias, see above
         None,
         description=(
             "The method to use for interpolation of variables (including the time"
@@ -145,7 +155,7 @@ class SpatialInterpolationParams:
     interp_spatial: bool | None = Query(
         None,
         description=(
-            "Whether to interpolate spatially. 'true': interpolate (linear unless"
+            "Whether to interpolate spatially. 'true': interpolate (linear, or idw where linear is not available, unless"
             " `interp_spatial_method` is given). 'false': strict mode, no"
             " interpolation; on point list datasets, a probe must match one of the"
             " points (within the `tolerance` of `interp_spatial_params`), otherwise"
@@ -153,21 +163,20 @@ class SpatialInterpolationParams:
             " An explicit `interp_spatial_method` takes precedence."
         ),
     )
-    interp_spatial_method: (
-        Literal["nearest", "linear", "barycentric", "cubic", "idw", "rbf", "polar_bilinear"] | None
-    ) = Query(
+    interp_spatial_method: SpatialInterpolationMethod | None = Query(  # noqa: RUF009 - Literal alias, see above
         None,
         description=(
             "The method to use for spatial interpolation. Takes precedence over"
-            " `interp_spatial`. Defaults to 'linear' with `interp_spatial=true`,"
+            " `interp_spatial`. Defaults to 'linear' with `interp_spatial=true` ('idw' where 'linear' is not available),"
             " and to 'nearest' otherwise. For probes, 'linear' is bilinear between"
             " the 4 corners of the grid cell, on regular and structured irregular"
             " grids alike. 'barycentric' interpolates in the triangles of structured"
             " irregular grids (each cell split along its (j, i)-(j+1, i+1) diagonal,"
-            " as in the meshes). On irregular grids, other methods but 'nearest' and"
-            " 'polar_bilinear' use IDW. 'barycentric' and 'polar_bilinear' (bilinear"
-            " interpolation in polar coordinates, for polar grids detected by the"
-            " conversion tool) are only available on the probe endpoints."
+            " as in the meshes). 'polar_bilinear' is bilinear interpolation in"
+            " polar coordinates, for polar grids detected by the conversion tool."
+            " The methods available depend on the grid of the dataset and on the"
+            " endpoint (see `interpolation.spatial` in the dataset metadata);"
+            " other methods are rejected with BAD_SELECTION."
         ),
     )
     interp_spatial_params: str = Query(

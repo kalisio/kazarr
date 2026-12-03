@@ -28,6 +28,8 @@ class InterpolationSpatialConfig(BaseModel):
     enabled: bool | None = None
     # None = not given: resolved by InterpolationConfig (see below)
     method: str | None = None
+    # Whether `method` was given, or derived from `interp_spatial` (see below)
+    explicit_method: bool = False
     # Setting padding to 1.0 as default in spatial interpolation parameters
     params: dict[str, Any] | None = Field(default_factory=lambda: {"padding": 1.0})
 
@@ -60,6 +62,9 @@ class InterpolationConfig(BaseModel):
                 if self.vars.time or self.vars.items
                 else "nearest"
             )
+        # Kept when given, e.g. when a resolved config is validated again
+        if "explicit_method" not in self.spatial.model_fields_set:
+            self.spatial.explicit_method = self.spatial.method is not None
         if self.spatial.method is None:
             self.spatial.method = (
                 DEFAULT_INTERPOLATION_METHOD if self.spatial.enabled else "nearest"

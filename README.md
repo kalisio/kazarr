@@ -32,6 +32,8 @@ The `datasets` endpoint accepts the following query parameters:
 Return metadata (dimensions, variables, attributes) for a specific Zarr dataset.
 The `dataset` parameter is expected to be the dataset id, that can be found with the previous endpoint.
 
+The metadata also describes the grid of the dataset (`grid`) and the interpolation methods available on it (`interpolation`), see [Available interpolation methods](#available-interpolation-methods).
+
 ### /datasets/{dataset}/extract (GET)
 
 Extracts a subset of the data based on a bounding box and a specific variable.
@@ -294,16 +296,16 @@ Interpolation is applied in four different scenarios:
    - *Supported methods*: `linear`, `nearest`, `zero`, `slinear`, `quadratic`, `cubic`, `quintic`, `polynomial`, `pchip`, `barycentric`, `krogh`, `akima`, `makima`.
    - *Parameters*: See the [Xarray documentation](https://docs.xarray.dev/en/latest/generated/xarray.DataArray.interp.html).
 2. **Regular Grid Mesh Extraction**: Triggered by the `extract` endpoint on regular grid datasets, utilizing SciPy's `RegularGridInterpolator`.
-   - *Supported methods*: `linear`, `nearest`, `slinear`, `cubic`, `quintic`, `pchip`.
+   - *Supported methods*: `nearest`, `linear`, `cubic` (only with at least 4 points along every axis: longitude, latitude and level).
    - *Parameters*: See the [SciPy documentation](https://docs.scipy.org/doc/scipy/reference/generated/scipy.interpolate.RegularGridInterpolator.html#scipy.interpolate.RegularGridInterpolator).
 3. **Irregular Grid Mesh Extraction**: Triggered by the `extract` endpoint on irregular grid datasets using SciPy or custom methods.
-   - *Supported methods*: `linear`, `nearest`, `cubic`, `RBF`, `IDW`.
+   - *Supported methods*: `nearest`, `linear`, `cubic` (not for the extraction of a whole volume with levels defined on the grid nodes, nor with less than 4 levels), `rbf`, `idw`.
    - *Parameters*: For RBF, see the [SciPy documentation](https://docs.scipy.org/doc/scipy/reference/generated/scipy.interpolate.RBFInterpolator.html).
    - **Special Cases for Level Interpolation:**
-     - *1D Level Variables*: Falls back to Xarray interpolation. Ensure `interp_spatial_method` is among the supported methods listed in Scenario 1.
+     - *1D Level Variables*: The level is interpolated by Xarray, linearly for `idw` and `rbf`.
      - *Multi-dimensional Level Variables*: Currently restricted to `linear` or `nearest` methods.
 4. **Point Probing**: Used by the `probe` endpoint to retrieve values over time.
-   - *Supported methods*: `nearest`, `linear` (on structured irregular grids, bilinear between the 4 corners of the grid cell, as on regular grids, see [Linear interpolation on structured grids](#probe-spatial-interpolation-linear-interpolation-on-structured-grids)), `barycentric` (on structured irregular grids, in the triangles of the grid), `IDW` (Inverse Distance Weighting, used for any other method on irregular grids, and for `linear` on point lists or with levels defined on the grid nodes) and, on polar grids, `polar_bilinear` (see [Polar grids](#probe-spatial-interpolation-polar-grids)).
+   - *Supported methods*: `nearest`, `linear` (on regular grids, and on structured irregular grids bilinear between the 4 corners of the grid cell, see [Linear interpolation on structured grids](#probe-spatial-interpolation-linear-interpolation-on-structured-grids)), `barycentric` (on structured irregular grids, in the triangles of the grid), `idw` (Inverse Distance Weighting, on irregular grids and point lists) and, on polar grids, `polar_bilinear` (see [Polar grids](#probe-spatial-interpolation-polar-grids)). See [Available interpolation methods](#available-interpolation-methods) for the methods of every grid.
    - *Parameters*:
      - `k`: Number of nearest neighbors to use (k-nearest-neighbors selection). **Default strategy** when neither `k` nor `radius` is given.
      - `radius`: Maximum search radius for neighbors (radius-based selection). Only used when explicitly given; ignored if `k` is also given.
@@ -333,7 +335,7 @@ For the two irregular-grid cases, a few implementation details worth knowing:
 
 `interp_spatial_method=polar_bilinear` performs a bilinear interpolation in polar coordinates (range, azimuth) on polar (radar like) grids. It is only available on the `probe`/`probes` endpoints.
 
-- **Grid structure**: it relies on the structure of the polar grid (center, azimuth of every beam, range of every gate), detected by the conversion tool and stored in the dataset metadata (`polar_grid`). Datasets which are not polar grids, or which were converted before this detection was added, return a `BAD_SELECTION` error: convert them again.
+- **Grid structure**: it relies on the structure of the polar grid (center, azimuth of every beam, range of every gate), detected by the conversion tool and stored in the dataset metadata (`polar_grid`; the `grid.polar` field of the `metadata` endpoint tells whether it is available). Datasets which are not polar grids, or which were converted before this detection was added, return a `BAD_SELECTION` error: convert them again.
 - **Interpolation**: the geodesic (WGS84) range and azimuth of the probe from the center locate its polar cell, whose 4 nodes are weighted bilinearly in range and azimuth. Missing (`NaN`) nodes are ignored, the weights of the others being renormalized.
 - **Boundaries**: probes beyond the last gate, or outside the sector of a non full circle grid, are outside the grid (`LOCATION_OUT_OF_BOUNDS`). Probes closer to the center than the first gate are interpolated between the two surrounding beams, at the first gate.
 - **Limitations**: levels defined on the grid nodes (multi-dimensional level variable) and polar grids with several horizontal grids (e.g. several radar elevations) are not supported.
@@ -346,7 +348,7 @@ On structured irregular grids (curvilinear or radial grids, whose `lon`/`lat` ar
 - **Geometry**: the cell is mapped to the plane tangent to the probe (gnomonic projection of the unit sphere, where the cell edges are straight lines), so that the interpolation is continuous from a cell to the next one, across the antimeridian or near the poles too. Full circle radial grids are interpolated across their seam.
 - **Missing values**: missing (`NaN`) nodes are ignored, the weights of the others being renormalized.
 - **Boundaries**: probes outside the cells of the grid (beyond its edges, in its holes, or in the empty disk around the center of a radial grid) are outside the grid (`LOCATION_OUT_OF_BOUNDS`). With data on cells (`mesh_data_on_cells`), the interpolation cells join the cell centers: the outer half cells are outside, as for interpolation on regular grids.
-- **Fallback to IDW**: on point lists (no cells) and with levels defined on the grid nodes (multi-dimensional level variable), `linear` still uses IDW.
+- **No cells**: point lists, and probes at a level with levels defined on the grid nodes (multi-dimensional level variable), have no cells: `linear` is rejected there (`BAD_SELECTION`), use `idw` (`interp_spatial=true` uses it).
 - **Radial grids**: on polar grids, `linear` is close to `polar_bilinear` but not equal: its cells have straight edges, while `polar_bilinear` interpolates along the range and azimuth of the beams.
 
 `interp_spatial_method=barycentric` interpolates the probes in the triangles of the grid instead: every cell `(j, i)` is split in 2 triangles along its `(j, i)`-`(j+1, i+1)` diagonal, as in the meshes returned by the `mesh` endpoint, and the value of a probe is the barycentric combination of the 3 nodes of its triangle (piecewise linear interpolation). It matches what the meshes display, but depends on the diagonal: where the field varies strongly from a node to the next (e.g. at the center of a cell whose diagonal corners have the same value), it differs from `linear`. Geometry, missing values, boundaries and data on cells are handled as for `linear`. It is only available on the `probe`/`probes` endpoints, for structured irregular grids without levels defined on the grid nodes (`BAD_SELECTION` otherwise).
@@ -361,10 +363,43 @@ Interpolation can be requested either with a boolean or with an explicit method.
 | `interp_time=true` and/or `interp_vars=...`, no `interp_vars_method` | `linear` |
 | none of them | `nearest` (closest time step / coordinate value) |
 | `interp_spatial_method=...` | that method |
-| `interp_spatial=true`, no `interp_spatial_method` | `linear` (for probes on structured irregular grids: bilinear in the grid cells, see [Linear interpolation on structured grids](#probe-spatial-interpolation-linear-interpolation-on-structured-grids); on irregular grids, any other method but `nearest`, `barycentric` and `polar_bilinear` uses IDW) |
+| `interp_spatial=true`, no `interp_spatial_method` | `linear`, or `idw` where `linear` is not available (probes on point lists, or at a level with levels defined on the grid nodes): the `interp_spatial_default` of the [metadata](#available-interpolation-methods) |
 | `interp_spatial=false`, or no `interp_spatial` | `nearest` |
 
 When the time is not interpolated, probes report the dataset time steps actually used, not the requested times.
+
+### Available interpolation methods
+
+The spatial interpolation methods available depend on the grid of the dataset and on the operation. A method which is not available is rejected with a `BAD_SELECTION` error listing the available ones: no method silently falls back to another one.
+
+| Grid | Probe | Probe at a level, levels on the grid nodes | Extract | Extract a volume, levels on the grid nodes |
+| --- | --- | --- | --- | --- |
+| Regular (1D `lon`/`lat` axes) | `nearest`, `linear` | | `nearest`, `linear`, `cubic` | |
+| Structured irregular (2D+ `lon`/`lat` arrays) | `nearest`, `linear`, `barycentric`, `idw`, and `polar_bilinear` on polar grids | `nearest`, `idw` | `nearest`, `linear`, `cubic`, `idw`, `rbf` | `nearest`, `linear`, `idw`, `rbf` |
+| Point list (1D `lon`/`lat` sharing their dimension) | `nearest`, `idw` | `nearest`, `idw` | `nearest`, `linear`, `cubic`, `idw`, `rbf` | `nearest`, `linear`, `idw`, `rbf` |
+
+`cubic` also needs at least 4 points along every 1D axis it interpolates (longitude and latitude of regular grids, regular levels).
+
+The `metadata` endpoint returns them for every dataset:
+
+```json
+"grid": {"type": "structured", "polar": false, "levels": "irregular"},
+"interpolation": {
+  "spatial": {
+    "probe": {"methods": ["nearest", "linear", "barycentric", "idw"], "default": "nearest", "interp_spatial_default": "linear"},
+    "probe_at_level": {"methods": ["nearest", "idw"], "default": "nearest", "interp_spatial_default": "idw"},
+    "extract": {"methods": ["nearest", "linear", "cubic", "idw", "rbf"], "default": "nearest", "interp_spatial_default": "linear"},
+    "extract_volume": {"methods": ["nearest", "linear", "idw", "rbf"], "default": "nearest", "interp_spatial_default": "linear"}
+  },
+  "vars": ["linear", "nearest", "zero", "slinear", "..."]
+}
+```
+
+- `grid.type`: `regular`, `structured` (structured irregular grid), `point_list` or `unstructured`; `grid.polar`: whether `polar_bilinear` is available; `grid.levels`: `none`, `regular` (1D level coordinate) or `irregular` (levels defined on the grid nodes).
+- `probe_at_level` and `extract_volume` (`is_3d=true` without a level) are only given for datasets with levels.
+- `default`: the method used without `interp_spatial` nor `interp_spatial_method`; `interp_spatial_default`: the method used with `interp_spatial=true`.
+- `vars`: the methods of `interp_vars_method` (time and variables interpolation), available on every dataset.
+- Datasets with several level variables report the most constraining one (levels on the grid nodes if any).
 
 ### Strict mode (point lists)
 

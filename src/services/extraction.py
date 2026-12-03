@@ -7,7 +7,7 @@ from fastapi import Request
 from loguru import logger as log
 
 from src import exceptions
-from src.processing import bbox, interpolation, output
+from src.processing import bbox, capabilities, interpolation, output
 from src.processing.contexts import BBoxContext, MultiTimeRange, TimeRange
 from src.processing.polar import (
     POLAR_BILINEAR_METHOD,
@@ -50,10 +50,6 @@ LEVEL_VARIABLE_KEY = "variables.level"
 # Large enough for coordinates stored as float32 (resolution ~1.5e-5 deg near
 # 180 deg of longitude), small enough to never match a neighbouring point.
 DEFAULT_STRICT_MATCH_TOLERANCE = 1e-5
-
-
-# Interpolation in the triangles of structured irregular grids (probes only)
-BARYCENTRIC_METHOD = "barycentric"
 
 
 def _prepare_time_reduce(
@@ -275,11 +271,19 @@ def extract(
 
     interp_vars_method = config.interpolation.vars.method
     interp_vars_params = config.interpolation.vars.params or {}
-    interp_spatial_method = config.interpolation.spatial.method
-    if interp_spatial_method in (POLAR_BILINEAR_METHOD, BARYCENTRIC_METHOD):
-        raise exceptions.BadSelection(
-            f"Spatial interpolation '{interp_spatial_method}' is only supported by the probe endpoints."
-        )
+    grid_info = capabilities.classify_grid(
+        dataset[lon_var],
+        dataset[lat_var],
+        dataset[level_var] if has_levels else None,
+        dataset_config,
+    )
+    interp_spatial_method = capabilities.resolve_spatial_method(
+        grid_info,
+        capabilities.EXTRACT,
+        config.interpolation.spatial.method,
+        config.interpolation.spatial.explicit_method,
+        volume=config.is_3d and level is None,
+    )
     interp_spatial_params = config.interpolation.spatial.params or {}
     index_padding = interp_spatial_params.pop("index_padding", 2)
     spatial_padding = interp_spatial_params.pop("padding", 1.0)
@@ -1062,7 +1066,6 @@ def probe(
         if config.interpolation.vars.time and time_var not in interp_vars:
             interp_vars.append(time_var)
 
-    interp_spatial_method = config.interpolation.spatial.method
     interp_spatial_params = config.interpolation.spatial.params or {}
     interp_vars_method = config.interpolation.vars.method
     interp_vars_params = config.interpolation.vars.params or {}
@@ -1079,38 +1082,41 @@ def probe(
     )
     has_regular_level = level_var is not None and dataset[level_var].ndim == 1
 
-    # Bilinear interpolation in polar coordinates: the structure of the polar
-    # grid is read from the dataset metadata (set by the conversion tool).
-    use_polar = interp_spatial_method == POLAR_BILINEAR_METHOD
-    polar_grid = None
-    if use_polar:
-        if is_regular_grid:
-            raise exceptions.BadSelection(
-                f"Spatial interpolation '{POLAR_BILINEAR_METHOD}' is only available for polar grids."
-            )
-        polar_grid = get_polar_grid(dataset_id, dataset_config, longitudes.dims)
-        if any(size != 1 for size in polar_grid.get("leading_dims", {}).values()):
-            raise exceptions.BadSelection(
-                f"Spatial interpolation '{POLAR_BILINEAR_METHOD}' is not supported for "
-                "polar grids with several horizontal grids (e.g. several elevations)."
-            )
-
-    if with_level and has_regular_level and interp_spatial_method != "nearest":
-        spatial_interp_vars.append(level_var)
-    if is_regular_grid and interp_spatial_method != "nearest":
-        spatial_interp_vars.extend([lon_var, lat_var])
-
     # Pre-parse levels to determine global with_level correctly
     parsed_levels = []
     for point in points:
         query_level = get_from_query(level_var, point.level, request)
         parsed_levels.append(float(query_level) if query_level is not None else None)
     with_level = any(lvl is not None for lvl in parsed_levels)
-    if use_polar and with_level and not has_regular_level:
-        raise exceptions.BadSelection(
-            f"Spatial interpolation '{POLAR_BILINEAR_METHOD}' does not support levels "
-            "defined on the polar grid nodes."
-        )
+
+    # Reject the methods not available on this grid (see capabilities.py)
+    grid_info = capabilities.classify_grid(
+        longitudes,
+        latitudes,
+        dataset[level_var] if level_var is not None and level_var in dataset else None,
+        dataset_config,
+    )
+    interp_spatial_method = capabilities.resolve_spatial_method(
+        grid_info,
+        capabilities.PROBE,
+        config.interpolation.spatial.method,
+        config.interpolation.spatial.explicit_method,
+        at_level=with_level,
+    )
+
+    # Bilinear interpolation in polar coordinates: the structure of the polar
+    # grid is read from the dataset metadata (set by the conversion tool).
+    use_polar = interp_spatial_method == POLAR_BILINEAR_METHOD
+    polar_grid = (
+        get_polar_grid(dataset_id, dataset_config, longitudes.dims)
+        if use_polar
+        else None
+    )
+
+    if with_level and has_regular_level and interp_spatial_method != "nearest":
+        spatial_interp_vars.append(level_var)
+    if is_regular_grid and interp_spatial_method != "nearest":
+        spatial_interp_vars.extend([lon_var, lat_var])
 
     knn_k = interp_spatial_params.get("k")
     use_knn = knn_k is not None or "radius" not in interp_spatial_params
@@ -1252,18 +1258,12 @@ def probe(
     # between the grid nodes: bilinear in the cells of the grid for linear
     # (as on regular grids), in its triangles (each cell split in 2, as in the
     # meshes) for barycentric. Levels defined on the grid nodes (irregular
-    # levels) have no such cells: linear uses IDW there.
+    # levels) have no such cells: both methods are rejected there (see
+    # capabilities.py), `interp_spatial=true` uses IDW.
     use_cells = (
-        interp_spatial_method in ("linear", BARYCENTRIC_METHOD)
+        interp_spatial_method in ("linear", capabilities.BARYCENTRIC_METHOD)
         and is_structured_irregular_grid
-        and not (with_level and not has_regular_level)
     )
-    if interp_spatial_method == BARYCENTRIC_METHOD and not use_cells:
-        raise exceptions.BadSelection(
-            f"Spatial interpolation '{BARYCENTRIC_METHOD}' is only available for "
-            "structured irregular grids (2D lon/lat arrays), without levels "
-            "defined on the grid nodes."
-        )
     # Strict mode (`interp_spatial=false`, nearest) on point lists, see below
     is_strict_point_list = config.interpolation.spatial.strict and is_point_list
 
@@ -1299,7 +1299,7 @@ def probe(
         )
         locate = (
             geometry.locate_triangles
-            if interp_spatial_method == BARYCENTRIC_METHOD
+            if interp_spatial_method == capabilities.BARYCENTRIC_METHOD
             else geometry.locate_bilinear
         )
         cell_stencil = locate(np.array(target_pts)[:, :3], nearest_idx, nearest_dist)

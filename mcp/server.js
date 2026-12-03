@@ -243,7 +243,7 @@ export function buildServer (options = {}) {
         'e.g. "optparam1:VALUE1,optparam2:VALUE2".'
       ),
       interp_spatial_method: z.enum(['nearest', 'linear', 'cubic', 'idw', 'rbf']).optional().describe(
-        'Spatial interpolation method applied after extraction (default: nearest).'
+        'Spatial interpolation method applied after extraction (default: nearest). The methods available on a dataset (interpolation.spatial.extract in its metadata) depend on its grid; other methods are rejected.'
       ),
       interp_spatial_params: z.string().optional().describe(
         'Extra parameters for spatial interpolation, e.g. "padding:1.5".'
@@ -316,7 +316,7 @@ export function buildServer (options = {}) {
       ]).optional().describe('Variable interpolation method.'),
       interp_vars_params: z.string().optional().describe('Variable interpolation extra params.'),
       interp_spatial_method: z.enum(['nearest', 'linear', 'barycentric', 'cubic', 'idw', 'rbf', 'polar_bilinear']).optional().describe(
-        'Spatial interpolation method used to compute the value at the exact probe location. On structured irregular grids, linear is bilinear between the 4 corners of the grid cell (as on regular grids) and barycentric interpolates in the triangles of the grid; other methods but nearest and polar_bilinear use IDW.'
+        'Spatial interpolation method used to compute the value at the exact probe location. On structured irregular grids, linear is bilinear between the 4 corners of the grid cell (as on regular grids) and barycentric interpolates in the triangles of the grid. The methods available on a dataset (interpolation.spatial.probe in its metadata) depend on its grid; other methods are rejected.'
       ),
       interp_spatial_params: z.string().optional().describe('Spatial interpolation extra params.'),
       as_dims: z.string().optional().describe('Comma-separated dimension variable names.')
@@ -372,7 +372,7 @@ export function buildServer (options = {}) {
       ]).optional().describe('Variable interpolation method.'),
       interp_vars_params: z.string().optional().describe('Variable interpolation extra params.'),
       interp_spatial_method: z.enum(['nearest', 'linear', 'barycentric', 'cubic', 'idw', 'rbf', 'polar_bilinear']).optional().describe(
-        'Spatial interpolation method. On structured irregular grids, linear is bilinear between the 4 corners of the grid cell (as on regular grids) and barycentric interpolates in the triangles of the grid; other methods but nearest and polar_bilinear use IDW.'
+        'Spatial interpolation method. On structured irregular grids, linear is bilinear between the 4 corners of the grid cell (as on regular grids) and barycentric interpolates in the triangles of the grid. The methods available on a dataset (interpolation.spatial.probe in its metadata) depend on its grid; other methods are rejected.'
       ),
       interp_spatial_params: z.string().optional().describe('Spatial interpolation extra params.'),
       as_dims: z.string().optional().describe('Comma-separated dimension variable names.')

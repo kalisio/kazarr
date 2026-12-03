@@ -1,7 +1,9 @@
-from typing import Any
+from typing import Any, get_args
 
 import numpy as np
 
+from src.processing import capabilities
+from src.schemas.requests import VarsInterpolationMethod
 from src.utils.data import dget, dgets, get_dataset_level_vars
 from src.utils.file import load_dataset, load_datasets
 
@@ -74,6 +76,23 @@ def dataset_metadata(dataset_id: str) -> dict[str, Any]:
             "max": str(np.datetime_as_string(t_max)),
         }
 
+    grid, interpolation = None, None
+    if lon_var in dataset and lat_var in dataset:
+        # The most constraining level variable: levels defined on the grid
+        # nodes (irregular) restrict the methods of the whole dataset.
+        levels = max(
+            (dataset[v] for v in level_vars if v in dataset),
+            key=lambda da: da.ndim,
+            default=None,
+        )
+        grid = capabilities.classify_grid(
+            dataset[lon_var], dataset[lat_var], levels, config
+        )
+        interpolation = {
+            "spatial": capabilities.interpolation_capabilities(grid),
+            "vars": list(get_args(VarsInterpolationMethod)),
+        }
+
     return {
         "id": dataset_id,
         "description": config.get("description", ""),
@@ -82,5 +101,7 @@ def dataset_metadata(dataset_id: str) -> dict[str, Any]:
         "bounding_box": bounding_box if bounding_box else None,
         "vertical_axis": vertical_axis if vertical_axis else None,
         "time_bounds": time_bounds if time_bounds else None,
+        "grid": grid.to_dict() if grid else None,
+        "interpolation": interpolation,
         "attributes": dataset.attrs,
     }
