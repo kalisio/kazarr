@@ -320,7 +320,7 @@ class TestRegularGrid3D:
             f"/datasets/{DATASET_REGULAR}/probe?variables=Value&time=2026-01-01&lon={LON_START}&lat={LAT_START}&level={LEVEL_START + LEVEL_STEP}",
         )
         point_interp = client.get(
-            f"/datasets/{DATASET_REGULAR}/probe?variables=Value&time=2026-01-01&lon={LON_START}&lat={LAT_START}&level={level_mid}&interp_spatial_method=idw",
+            f"/datasets/{DATASET_REGULAR}/probe?variables=Value&time=2026-01-01&lon={LON_START}&lat={LAT_START}&level={level_mid}&interp_spatial_method=linear",
         )
         assert point1.status_code == 200
         assert point2.status_code == 200
