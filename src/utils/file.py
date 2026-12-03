@@ -33,7 +33,7 @@ DATASET_VERSION_TTL_ENV_VAR = "DATASET_VERSION_TTL"
 DEFAULT_DATASET_VERSION_TTL = 5
 # Above this number of entries, expired versions are purged from the cache
 DATASET_VERSION_CACHE_PURGE_SIZE = 1000
-# Max total size of the coordinates (lon, lat, level) of a dataset loaded in
+# Max total size of the coordinates (lon, lat, time, level) of a dataset loaded in
 # memory when the dataset is opened, so that they are not read again from the
 # storage on each request (0 disables it)
 COORDS_PRELOAD_MAX_SIZE_ENV_VAR = "COORDS_PRELOAD_MAX_SIZE"
@@ -146,10 +146,12 @@ def get_coords_preload_max_size():
 
 
 def preload_coordinates(dataset):
-    """Load the lon, lat and level variables of a dataset in memory.
+    """Load the lon, lat, time and level variables of a dataset in memory.
 
     Opened with dask, these variables are otherwise read again from the
-    storage on each request (e.g. 2D lon/lat arrays of curvilinear grids).
+    storage on each request (e.g. 2D lon/lat arrays of curvilinear grids, or a
+    time coordinate that is not an index, read several times per request when
+    selecting the time).
     Index coordinates are already in memory. Variables are loaded in this
     order until the size limit is reached.
     """
@@ -157,7 +159,11 @@ def preload_coordinates(dataset):
     if max_size <= 0:
         return dataset
     config = dataset.attrs.get("kazarr", {})
-    names = [dget(config, "variables.lon"), dget(config, "variables.lat")]
+    names = [
+        dget(config, "variables.lon"),
+        dget(config, "variables.lat"),
+        dget(config, "variables.time"),
+    ]
     level_vars = get_dataset_level_vars(dataset, config)
     if isinstance(level_vars, str):
         names.append(level_vars)
