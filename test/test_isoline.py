@@ -25,8 +25,10 @@ CURVILINEAR = "isoline_curvilinear"
 WITH_NAN = "isoline_nan"
 POINT_LIST = "isoline_points"
 WITH_TIME = "isoline_time"
+WITH_LEVEL = "isoline_level"
 
 TIMES = pd.date_range("2026-10-05", periods=3, freq="D")
+LEVELS = [500.0, 850.0]  # isobaricInhPa, value = (i + 1) * two_bumps at the i-th level
 
 BUMPS = [(-4.0, 45.0), (4.0, 45.0)]  # (lon, lat) centers of two gaussian bumps
 
@@ -39,10 +41,12 @@ def ring(lon, lat, lon0=0.0, lat0=0.0):
     return np.sqrt((lon - lon0) ** 2 + (lat - lat0) ** 2)
 
 
-def save(ds, name, lon="lon", lat="lat", time=None):
+def save(ds, name, lon="lon", lat="lat", time=None, level=None):
     variables = {"lon": lon, "lat": lat}
     if time is not None:
         variables["time"] = time
+    if level is not None:
+        variables["level"] = level
     ds.attrs["kazarr"] = {"variables": variables}
     ds.to_zarr(os.path.join(TMP_FOLDER, f"{name}.zarr"), mode="w", zarr_format=2, consolidated=True)
 
@@ -73,6 +77,13 @@ def datasets():
         coords={"time": TIMES, "lat": lat, "lon": lon},
     ).chunk({"time": 1, "lat": 50, "lon": 50})
     save(ds, WITH_TIME, time="time")
+
+    # Same grid with a vertical dimension: value = (i + 1) * two_bumps at the i-th level
+    ds = xr.Dataset(
+        {"value": (("isobaricInhPa", "lat", "lon"), np.stack([field * (i + 1) for i in range(len(LEVELS))]))},
+        coords={"isobaricInhPa": LEVELS, "lat": lat, "lon": lon},
+    ).chunk({"isobaricInhPa": 1, "lat": 50, "lon": 50})
+    save(ds, WITH_LEVEL, level="isobaricInhPa")
 
     # Global regular grid in [0, 360[ with a disc centered on lon=0 (dataset seam)
     lon = np.arange(0.0, 360.0, 1.0)
@@ -546,3 +557,45 @@ class TestIsolineTime:
         response = self.get(client, "thresholds=0.5&time=not-a-date")
         assert response.status_code == 400
         assert "INVALID_DATETIME_FORMAT" in response.text
+
+
+@pytest.mark.Isoline
+class TestIsolineLevel:
+    """Level selection on a dataset where value = (i + 1) * two_bumps at the
+    i-th level (500 and 850 hPa)."""
+
+    def get(self, client, query):
+        return client.get(f"/datasets/{WITH_LEVEL}/isoline?variable=value&thresholds=0.5&{query}")
+
+    def assert_isoline_of(self, response, factor, threshold=0.5):
+        assert response.status_code == 200, response.text
+        coords = all_coords(response.json()[str(threshold)])
+        assert len(coords) > 0
+        np.testing.assert_allclose(
+            factor * two_bumps(coords[:, 0], coords[:, 1]), threshold, atol=0.02
+        )
+
+    @pytest.mark.parametrize("level, factor", [(500, 1), (850, 2), (800, 2)])
+    def test_level_selection(self, client: TestClient, level, factor):
+        """The closest level is used, eg 850 hPa for 800 hPa."""
+        self.assert_isoline_of(self.get(client, f"level={level}"), factor)
+
+    def test_level_as_level_variable(self, client: TestClient):
+        """The level can also be given as a query parameter named after the level variable."""
+        self.assert_isoline_of(self.get(client, "isobaricInhPa=850"), 2)
+
+    def test_level_interpolation(self, client: TestClient):
+        """Linear interpolation halfway between 500 (x1) and 850 hPa (x2) gives x1.5."""
+        self.assert_isoline_of(
+            self.get(client, "level=675&interp_vars=isobaricInhPa&interp_vars_method=linear"), 1.5
+        )
+
+    def test_missing_level(self, client: TestClient):
+        response = self.get(client, "")
+        assert response.status_code == 400
+        assert "MISSING_DIMENSIONS_OR_COORDINATES" in response.text
+
+    def test_level_without_vertical_dimension(self, client: TestClient):
+        response = client.get(f"/datasets/{REGULAR}/isoline?variable=value&thresholds=0.5&level=500")
+        assert response.status_code == 400
+        assert "BAD_SELECTION" in response.text

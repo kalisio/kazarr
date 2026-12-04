@@ -19,7 +19,7 @@ router = APIRouter(tags=["Isoline"])
     "/datasets/{dataset:path}/isoline",
     summary="Get isolines for a specific variable at a specific time",
     description="Lines of equal value of a variable at a time, eg isotherms or isobars, as raw data or GeoJSON. "
-    "A single time is required when the dataset has a time dimension. "
+    "A single time is required when the dataset has a time dimension, and a single level when the variable has a vertical dimension. "
     "Use listDatasets to get the names of the datasets and getDatasetMetadata to get the names of their variables, dimensions and time bounds.",
     operation_id="getIsolines",
 )
@@ -46,6 +46,14 @@ async def isoline_data(
             "3, 8, 13, 15). The relative mode requires min, and doesn't apply to a list of values."
         ),
     ] = "absolute",
+    level: Annotated[
+        float | None,
+        Query(
+            description="Vertical coordinate (altitude, depth, pressure...) of the level, required when the "
+            "variable has a vertical dimension, eg 500 for 500 hPa. The closest level of the dataset is used, "
+            "unless the level variable is in `interp_vars`."
+        ),
+    ] = None,
 ):
     interp_vars_params = base.interp_vars_params
     if interp_vars_params is not None and ":" in interp_vars_params:
@@ -79,6 +87,7 @@ async def isoline_data(
             base.variable,
             parsed_thresholds,
             time=time.time,
+            level=level,
             format=base.format,
             config=config,
             cancel_event=cancel_event,

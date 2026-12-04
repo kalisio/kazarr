@@ -19,6 +19,7 @@ from src.utils.data import (
     dget,
     dgets,
     get_bounded_time,
+    get_level_var,
     get_required_dims_and_coords,
     is_time_out_of_bounds_data,
     sel,
@@ -37,6 +38,7 @@ def isoline(
     variable: str,
     thresholds: list[float] | ThresholdRange,
     time: str | None = None,
+    level: float | None = None,
     format: str = "raw",
     config: dict[str, Any] | ExtractionConfig | None = None,
     cancel_event: threading.Event | None = None,
@@ -46,7 +48,7 @@ def isoline(
         config = ExtractionConfig.model_validate(config or {})
     step_logger = StepLoggerAndAborter(
         "isoline",
-        parameters=(dataset_id, variable, thresholds, time, format, config),
+        parameters=(dataset_id, variable, thresholds, time, level, format, config),
         cancel_event=cancel_event,
     )
 
@@ -94,6 +96,21 @@ def isoline(
             request.query_params._dict.pop("time", None)
     if len(missing_vars) > 0:
         raise exceptions.BadConfigurationVariable(missing_vars)
+
+    # The level is also accepted as a query parameter named after the level variable, eg isobaricInhPa=500
+    level_var = get_level_var(dataset, dataset_config, variable)
+    query_level = get_from_query(level_var, level, request)
+    if query_level is not None:
+        if level_var is None or level_var not in dataset:
+            raise exceptions.BadSelection(f"Variable '{variable}' has no vertical level to select.")
+        if dataset[level_var].ndim != 1:
+            raise exceptions.BadSelection(
+                f"Level variable '{level_var}' is not a 1D coordinate, a level cannot be selected."
+            )
+        # Closest level of the dataset, unless the level variable is interpolated (interp_vars)
+        fixed_coords[level_var] = float(query_level)
+        if level_var in config.interpolation.vars.items and level_var not in interp_vars:
+            interp_vars.append(level_var)
 
     # Handle [0, 360] datasets and bounding boxes crossing the antimeridian
     bounding_box = BBoxContext.from_tuple(config.bbox)
