@@ -159,6 +159,7 @@ async def request_cancelled_handler(request: Request, exc: exceptions.RequestCan
     "/",
     summary="API Root",
     description="Provides basic information about the kazarr API.",
+    operation_id="getApiInfo",
 )
 def read_root() -> Any:
     return {
@@ -182,6 +183,7 @@ def read_root() -> Any:
     "/health",
     summary="Health Check",
     description="Check the health status of the kazarr API.",
+    operation_id="healthcheck",
 )
 def health_check() -> Any:
     return {"status": "ok"}

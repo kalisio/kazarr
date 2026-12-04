@@ -2,9 +2,10 @@ import asyncio
 import threading
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Query, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
 
+import src.schemas.requests as models
 from src.services import mesh as mesh_service
 from src.utils.requests import watch_disconnection
 
@@ -12,11 +13,14 @@ router = APIRouter(tags=["Mesh"])
 
 
 @router.get(
-    "/datasets/{dataset:path}/mesh", summary="Get mesh representation of the dataset"
+    "/datasets/{dataset:path}/mesh",
+    summary="Get mesh representation of the dataset",
+    description="Geometry of the grid of the dataset, without values, eg to display it.",
+    operation_id="getMesh",
 )
 async def mesh(
     request: Request,
-    dataset: Annotated[str, Path(description="The path to the dataset")],
+    dataset: Annotated[str, models.DATASET_PATH],
     format: Annotated[
         str,
         Query(

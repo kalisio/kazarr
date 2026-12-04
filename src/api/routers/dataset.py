@@ -6,16 +6,26 @@ from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
+import src.schemas.requests as models
 import src.services.dataset as dataset_service
 import src.utils.file as file_utils
 
 router = APIRouter(tags=["Dataset"])
 
 
-@router.get("/datasets", summary="List available datasets")
+@router.get(
+    "/datasets",
+    summary="List available datasets",
+    description="Names of the available datasets, to be given as `dataset` to the other operations. "
+    "Use getDatasetMetadata to get the variables, dimensions and time bounds of a dataset.",
+    operation_id="listDatasets",
+)
 async def list_datasets(
     search_path: Annotated[
-        str | None, Query(description="The path to search for datasets")
+        str | None,
+        Query(
+            description="Folder to search for datasets, eg 'analyses'. Names are always returned from the root folder.",
+        ),
     ] = None,
 ) -> Any:
     return await run_in_threadpool(dataset_service.list_datasets, search_path)
@@ -28,8 +38,19 @@ async def redirect_datasets(request: Request):
     return RedirectResponse(url=new_url, status_code=301)
 
 
-@router.get("/datasets/{dataset:path}/metadata", summary="Get dataset information")
-async def dataset_metadata(dataset: str, request: Request, response: Response) -> Any:
+@router.get(
+    "/datasets/{dataset:path}/metadata",
+    summary="Get dataset information",
+    description="Variables of the dataset with their dimensions, shape and attributes (eg units), coordinates, "
+    "bounding box, vertical axis and time bounds, grid and interpolation methods available on the dataset. "
+    "Use it before querying data to know the names of the variables and the available times.",
+    operation_id="getDatasetMetadata",
+)
+async def dataset_metadata(
+    dataset: Annotated[str, models.DATASET_PATH],
+    request: Request,
+    response: Response,
+) -> Any:
     # 304 Not Modified handling so that clients can know when a dataset has been updated
     # For now, only works for datasets stored on S3
     last_modified = await run_in_threadpool(

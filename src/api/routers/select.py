@@ -17,6 +17,10 @@ router = APIRouter(tags=["Select"])
 @router.get(
     "/datasets/{dataset:path}/select",
     summary="Get data for free selection of dimensions and coordinates",
+    description="All the values of a variable as raw multi-dimensional arrays, other query parameters "
+    "named after dimensions or coordinates fixing their value. Results can be large, prefer extractData or probeData. "
+    "Use listDatasets to get the names of the datasets and getDatasetMetadata to get the names of their variables, dimensions and time bounds.",
+    operation_id="selectData",
 )
 async def free_selection_data(
     request: Request,

@@ -18,6 +18,10 @@ router = APIRouter(tags=["Probe"])
 @router.get(
     "/datasets/{dataset:path}/probe",
     summary="Get data at specific coordinates over time",
+    description="Values of one or more variables at a location, at all times of the dataset "
+    "unless `time` or `times` is given, eg a weather forecast at a city. "
+    "Use listDatasets to get the names of the datasets and getDatasetMetadata to get the names of their variables, dimensions and time bounds.",
+    operation_id="probeData",
 )
 async def probe_data(
     request: Request,
@@ -96,6 +100,12 @@ async def probe_data(
 @router.post(
     "/datasets/{dataset:path}/probes",
     summary="Get data at multiple coordinates (batch probe)",
+    description="Values of one or more variables at several locations in a single request. "
+    "The body lists either `points` (all times for each point), or a `path` with one time per point in `times` "
+    "(eg along a trajectory), or a GeoJSON FeatureCollection of Point features (with optional `times` property) "
+    "or of a single LineString feature (with `times` property). "
+    "Use listDatasets to get the names of the datasets and getDatasetMetadata to get the names of their variables, dimensions and time bounds.",
+    operation_id="probePoints",
 )
 async def probe_data_multi(
     request: Request,

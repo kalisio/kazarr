@@ -15,7 +15,15 @@ from src.utils.requests import watch_disconnection
 router = APIRouter(tags=["Extraction"])
 
 
-@router.get("/datasets/{dataset:path}/extract", summary="Get data at a specific time")
+@router.get(
+    "/datasets/{dataset:path}/extract",
+    summary="Get data at a specific time",
+    description="Values of a variable over an area, at a time or over a time range "
+    "(possibly reduced to a single field with `time_reduce`), as raw arrays, GeoJSON or mesh. "
+    "Restrict the area with the bounding box to limit the size of the result. "
+    "Use listDatasets to get the names of the datasets and getDatasetMetadata to get the names of their variables, dimensions and time bounds.",
+    operation_id="extractData",
+)
 async def extract_data(
     request: Request,
     base: Annotated[models.MeshFormatParams, Depends()],

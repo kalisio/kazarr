@@ -18,6 +18,10 @@ router = APIRouter(tags=["Isoline"])
 @router.get(
     "/datasets/{dataset:path}/isoline",
     summary="Get isolines for a specific variable at a specific time",
+    description="Lines of equal value of a variable at a time, eg isotherms or isobars, as raw data or GeoJSON. "
+    "A single time is required when the dataset has a time dimension. "
+    "Use listDatasets to get the names of the datasets and getDatasetMetadata to get the names of their variables, dimensions and time bounds.",
+    operation_id="getIsolines",
 )
 async def isoline_data(
     request: Request,

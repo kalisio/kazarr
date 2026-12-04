@@ -37,9 +37,16 @@ SpatialInterpolationMethod = Literal[
 ]
 
 
+# Name of the dataset in paths, as returned by the list of datasets. It can contain '/'.
+DATASET_PATH = Path(
+    ...,
+    description="Name of the dataset as returned by listDatasets, it can contain '/'",
+)
+
+
 @dataclass
 class BaseParams:
-    dataset: str = Path(..., description="The path to the dataset to extract data from")
+    dataset: str = DATASET_PATH
     variable: str = Query(..., description="Name of the variable to query")
     format: Literal["raw", "geojson"] = Query(
         "raw",
@@ -59,7 +66,8 @@ class BaseParams:
     )
     interp_vars_params: str | None = Query(
         None,
-        description='Interpolation configuration. Must be defined with : "interpolation=optparam1:VALUE1,optparam2:VALUE2,..." where optparam are optional parameters depending on the method.',
+        description="Parameters of the interpolation of variables as comma-separated key:value pairs, depending on the method, eg 'order:2'",
+        examples=["order:2"],
     )
     as_dims: list[str] = Query(  # noqa: RUF009 - The ruff error "Do not perform function call `Query` in dataclass defaults" will not be a problem with FastAPI
         [],
@@ -123,7 +131,12 @@ class BBoxParams:
 class TimeParams:
     time: str | None = Query(
         None,
-        description="Time for which to retrieve data.",
+        description=(
+            "Time for which to retrieve data, as an ISO 8601 date-time, eg '2026-08-09T12:00:00Z', or a range 'start/end'. "
+            "The closest time of the dataset is used unless `interp_time` is set. Not set: all times of the dataset. "
+            "Required by operations needing a single time, such as isolines, when the dataset has a time dimension."
+        ),
+        examples=["2026-08-09T12:00:00Z", "2026-08-09T06:00:00Z/2026-08-09T12:00:00Z"],
     )
     interp_time: bool = Query(
         False,
@@ -134,7 +147,7 @@ class TimeParams:
 class MultiTimeParams(TimeParams):
     times: list[str] | None = Query(  # noqa: RUF009 - The ruff error "Do not perform function call `Query` in dataclass defaults" will not be a problem with FastAPI
         None,
-        description="List of times for which to retrieve data.",
+        description="List of times for which to retrieve data, as ISO 8601 date-times or ranges 'start/end' (see `time`)",
     )
 
 
@@ -181,7 +194,13 @@ class SpatialInterpolationParams:
     )
     interp_spatial_params: str = Query(
         "padding:1.0",
-        description='Interpolation configuration. Must be defined with : "interpolation=padding:FLOAT_COEFF,optparam1:VALUE1,optparam2:VALUE2,..."',
+        description=(
+            "Parameters of the spatial interpolation as comma-separated key:value pairs:"
+            " 'padding' extends the bounding box by this coefficient to include data around it,"
+            " 'tolerance' is the maximum difference in degrees between a probe and a point of a point list in strict mode,"
+            " other parameters depend on the method, eg 'padding:0.5,neighbors:5'"
+        ),
+        examples=["padding:1.0", "padding:0.5,neighbors:5"],
     )
 
 
