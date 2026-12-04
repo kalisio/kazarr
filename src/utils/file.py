@@ -279,6 +279,12 @@ def load_json(path):
     return datasets
 
 
+# Datasets are identified by their path relative to the datasets folder, without leading slash,
+# eg 'forecasts/arpege/0.25', which is also accepted with a leading slash
+def get_dataset_id(dataset_path):
+    return dataset_path.lstrip("/")
+
+
 def find_datasets(path="/"):
     if not s3_credentials_exists():
         datasets = []
@@ -291,8 +297,10 @@ def find_datasets(path="/"):
                 if dirname.endswith(ZARR_EXTENSION):
                     found_path = os.path.join(root, dirname)
                     datasets.append(
-                        found_path.replace(get_datasets_path(), "").replace(
-                            ZARR_EXTENSION, ""
+                        get_dataset_id(
+                            found_path.replace(get_datasets_path(), "").replace(
+                                ZARR_EXTENSION, ""
+                            )
                         )
                     )
         return datasets
@@ -313,9 +321,12 @@ def find_datasets(path="/"):
                 if dirname.endswith(ZARR_EXTENSION):
                     found_path = f"{root}/{dirname}"
                     datasets.append(
-                        found_path.replace(
-                            os.path.join(bucket, get_datasets_path().rstrip("/")), ""
-                        ).replace(ZARR_EXTENSION, "")
+                        get_dataset_id(
+                            found_path.replace(
+                                os.path.join(bucket, get_datasets_path().rstrip("/")),
+                                "",
+                            ).replace(ZARR_EXTENSION, "")
+                        )
                     )
                     dirs.remove(dirname)
     except NoCredentialsError:
@@ -332,12 +343,13 @@ def load_datasets(search_path=None):
 
 # Load a dataset and its configuration from its ID
 def load_dataset(dataset_path):
-    dataset = load(dataset_path + ZARR_EXTENSION)
+    dataset = load(get_dataset_id(dataset_path) + ZARR_EXTENSION)
     config = copy.deepcopy(dataset.attrs.get("kazarr", {}))
     return dataset, config
 
 
 def get_dataset_last_modified(dataset_id: str) -> os.stat_result | str | None:
+    dataset_id = get_dataset_id(dataset_id)
     path = dataset_id + ZARR_EXTENSION
     if not s3_credentials_exists():
         full_path = os.path.join(get_datasets_path().rstrip("/"), path)

@@ -5,7 +5,7 @@ import numpy as np
 from src.processing import capabilities
 from src.schemas.requests import VarsInterpolationMethod
 from src.utils.data import dget, dgets, get_dataset_level_vars
-from src.utils.file import load_dataset, load_datasets
+from src.utils.file import get_dataset_id, load_dataset, load_datasets
 
 
 def list_datasets(search_path: str | None = None) -> dict[str, Any]:
@@ -94,7 +94,7 @@ def dataset_metadata(dataset_id: str) -> dict[str, Any]:
         }
 
     return {
-        "id": dataset_id,
+        "id": get_dataset_id(dataset_id),
         "description": config.get("description", ""),
         "variables": variables,
         "coordinates": coords,

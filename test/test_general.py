@@ -2,7 +2,11 @@
 test_general.py — General API tests (health, dataset listing, dataset metadata).
 """
 
+import os
+
+import numpy as np
 import pytest
+import xarray as xr
 from fastapi.testclient import TestClient
 
 
@@ -21,6 +25,26 @@ class TestGeneral:
         data = response.json()
         assert "datasets" in data
         assert isinstance(data["datasets"], list)
+
+    def test_dataset_ids(self, client: TestClient):
+        # Dataset in a subfolder so that its ID contains a slash
+        folder = os.path.join(os.environ["TEST_TMP_FOLDER"], "general")
+        os.makedirs(folder, exist_ok=True)
+        dataset = xr.Dataset(
+            {"value": (("lat", "lon"), np.zeros((2, 2)))},
+            coords={"lat": [40.0, 41.0], "lon": [0.0, 1.0]},
+        )
+        dataset.attrs["kazarr"] = {"variables": {"lon": "lon", "lat": "lat"}}
+        dataset.to_zarr(os.path.join(folder, "sample.zarr"), mode="w", zarr_format=2, consolidated=True)
+
+        response = client.get("/datasets?search_path=general")
+
+        assert response.status_code == 200
+        # IDs are listed without leading slash so that they can be used as is in other endpoints
+        assert response.json()["datasets"] == ["general/sample"]
+        assert client.get("/datasets/general/sample/metadata").json()["id"] == "general/sample"
+        # A leading slash is also accepted
+        assert client.get("/datasets//general/sample/metadata").json()["id"] == "general/sample"
 
     def test_list_datasets_with_search_path(self, client: TestClient):
         response = client.get("/datasets?search_path=/")
