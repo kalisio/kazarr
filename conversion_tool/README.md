@@ -517,6 +517,15 @@ Save the resulting Zarr dataset to local storage or S3.
 | `chunk_size`         | Number or String | Target size of the uncompressed Zarr chunks, as a number of MiB (`16`) or a size (`"16MiB"`, `"1GB"`). See [Chunks](#chunks). Also used after the merge of `load_and_merge_from_grib`. Default: 8 |
 | `chunks`             | Object  | Chunk size of some dimensions, e.g. `{"step": 1, "isobaricInhPa": 1}`, for all the variables having them. `-1` stands for the whole dimension. The other dimensions share what is left of `chunk_size`. See [Chunks](#chunks). Optional |
 
+The history of the dataset (`kazarr.history` in the Zarr attributes) gets an entry for each save, with its `type` (`CREATE`, `OVERWRITE` or `UPDATE`), its `start_date` and `end_date`, the target chunk size and metrics to compare conversions (for instance with different `chunk_size`):
+
+| Field             | Description |
+| ----------------- | ----------- |
+| `duration_s`      | Duration in seconds from the start of the pipeline to the end of the save (the `clean` process is not included) |
+| `save_duration_s` | Duration in seconds of the save alone: rechunking, computation of the Dask graph and writing |
+| `chunk_size_mib`  | Target size of the uncompressed chunks in MiB, from `chunk_size` (see [Chunks](#chunks)) |
+| `peak_memory_mib` | Peak resident memory in MiB of the process since it started, plus the peak of each Dask worker when a distributed client runs (`--dask-dashboard`), which is an upper bound since they may not peak at the same time. Missing on Windows |
+
 #### Chunks
 
 A chunk is the unit that kazarr downloads and decompresses: reading a single value reads its whole chunk. Chunks are therefore shaped for maps, which read one time and one level over a spatial window.

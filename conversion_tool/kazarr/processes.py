@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +44,7 @@ from kazarr.utils import (
     dataset_exists,
     dget,
     get_chunk_size_mb,
+    get_conversion_metrics,
     get_dataset_config_value,
     get_dataset_history,
     get_redundant_dimensions,
@@ -1304,6 +1306,7 @@ def detect_polar_grid_structure(dataset, config):
 
 def save(dataset, config):
     """Save the final dataset to Zarr format locally or on S3."""
+    save_start_time = time.time()
     path = get_dataset_config_value(dataset, config, "save_path")
     if path is None:
         path = get_dataset_config_value(
@@ -1395,9 +1398,8 @@ def save(dataset, config):
 
     logger.info("Saving dataset to Zarr format to %s...", write_path)
 
-    dataset = rechunk_if_needed(
-        dataset, get_chunk_size_mb(dataset, config), config=config
-    )
+    chunk_size_mb = get_chunk_size_mb(dataset, config)
+    dataset = rechunk_if_needed(dataset, chunk_size_mb, config=config)
 
     zarr_kwargs = {
         "mode": "w",
@@ -1441,6 +1443,10 @@ def save(dataset, config):
     # Update metadata with end date indicating success
     end_date = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     kazarr_metadata["history"][-1]["end_date"] = end_date
+    metrics = get_conversion_metrics(config, save_start_time)
+    kazarr_metadata["history"][-1].update(metrics)
+    kazarr_metadata["history"][-1]["chunk_size_mib"] = round(chunk_size_mb, 2)
+    logger.info("Conversion metrics: %s", metrics)
     update_dataset_history(final_path, config, kazarr_metadata["history"])
 
     return dataset, config

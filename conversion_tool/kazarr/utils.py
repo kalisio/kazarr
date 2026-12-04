@@ -3,10 +3,15 @@ import logging
 import math
 import os
 import shutil
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 try:
     import eccodes
 except ImportError:
@@ -766,6 +771,55 @@ def load_custom_eccodes(custom_codes_path=None):
         os.environ[codes_env_var] = codes_env_var_value
         if hasattr(eccodes, "codes_set_definitions_path"):
             eccodes.codes_set_definitions_path(codes_env_var_value)
+
+
+CONVERSION_START_TIME_KEY = "conversion_start_time"
+
+
+def _peak_rss_mib():
+    """Peak resident memory of the current process since it started, in MiB,
+    or None when it cannot be measured (Windows)."""
+    # On Linux, ru_maxrss is kept across fork and exec: a Dask worker would
+    # report the peak of the process that spawned it. VmHWM is not.
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) / 1024  # KiB
+    except OSError:
+        pass
+    if resource is None:
+        return None
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # Bytes on macOS, KiB on Linux
+    return peak / 1024**2 if sys.platform == "darwin" else peak / 1024
+
+
+def get_conversion_metrics(config, save_start_time):
+    """Duration and peak memory of the conversion, stored in the history of
+    the dataset. The duration runs from the start of the pipeline (or of the
+    save when it is unknown) to now. The memory is the peak of the process
+    since it started, plus the peak of each Dask worker when a distributed
+    client runs (an upper bound, since they may not peak at the same time)."""
+    now = time.time()
+    start_time = config.get(CONVERSION_START_TIME_KEY, save_start_time)
+    metrics = {
+        "duration_s": round(now - start_time, 2),
+        "save_duration_s": round(now - save_start_time, 2),
+    }
+    peak = _peak_rss_mib()
+    if peak is not None:
+        try:
+            from distributed import get_client
+
+            workers = get_client().run(_peak_rss_mib)
+            peak += sum(v for v in workers.values() if v is not None)
+        except (ImportError, ValueError):  # No distributed client
+            pass
+        except Exception as e:
+            logger.debug("Could not read the peak memory of Dask workers: %s", e)
+        metrics["peak_memory_mib"] = round(peak, 1)
+    return metrics
 
 
 def dataset_exists(path, config):

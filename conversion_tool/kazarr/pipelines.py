@@ -6,6 +6,7 @@ import time
 from kazarr import processes as proc
 from kazarr.exceptions import PipelineError
 from kazarr.utils import (
+    CONVERSION_START_TIME_KEY,
     camel_to_snake,
     dget,
     init_store_as_secondary,
@@ -42,6 +43,8 @@ def get_process(name):
 def pipeline(config, name, dataset=None):
     """Run a defined pipeline of processes on the dataset according to the provided configuration."""
     start_time = time.time()
+    # Set by the top-level pipeline only, sub-pipelines inherit it
+    config.setdefault(CONVERSION_START_TIME_KEY, start_time)
     pipelines = dget(config, "pipelines", {})
 
     if name not in pipelines:
