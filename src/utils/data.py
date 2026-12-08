@@ -337,6 +337,154 @@ def get_times_in_range(dataset, time_var, time_range: TimeRange | MultiTimeRange
 
 
 # Smart selection on a dataset variable with coordinates and dimensions
+def _coord_as_float(values):
+    """Values of a coordinate as float64 (datetimes as nanoseconds)."""
+    values = np.asarray(values)
+    if np.issubdtype(values.dtype, np.datetime64):
+        values = values.astype("datetime64[ns]")
+        floats = values.astype("int64").astype(np.float64)
+        floats[np.isnat(values)] = np.nan
+        return floats
+    if np.issubdtype(values.dtype, np.timedelta64):
+        values = values.astype("timedelta64[ns]")
+        floats = values.astype("int64").astype(np.float64)
+        floats[np.isnat(values)] = np.nan
+        return floats
+    if np.issubdtype(values.dtype, np.number):
+        return values.astype(np.float64)
+    return None
+
+
+def _sel_pointwise_linear(
+    dataset,
+    variable,
+    fixed_coords,
+    fixed_dims,
+    interp_vars,
+    interp_method,
+    interp_methods,
+    interp_config,
+):
+    """Pointwise selection with linear interpolation, or None if it does not apply.
+
+    When every coordinate value is an array along a new sample dimension (e.g.
+    one (lon, lat, time) sample per probe and time step), the generic path of
+    sel() selects first the nearest values (e.g. the time steps), which gives
+    the whole interpolated dimensions (e.g. a whole map) for every sample,
+    then interpolates them: with many samples, it processes far more data than
+    needed. Here, the 2 neighbors of each sample along each interpolated
+    dimension are selected at once with the nearest values (vectorized
+    indexing reads only these values), then weighted. Values outside the
+    coordinates are NaN, and a NaN neighbor gives NaN, as with interp().
+    """
+    if not interp_vars or interp_config or variable not in dataset:
+        return None
+    da_var = dataset[variable]
+
+    sample_dim = None
+    linear_vars, nearest_vars = [], []
+    # Dimension indexed by each coordinate (e.g. the 'datetimes' coordinate of
+    # the 'step' dimension), and the values of the coordinate along it
+    coord_dims, coord_values = {}, {}
+    for var, val in fixed_coords.items():
+        if not isinstance(val, xr.DataArray) or val.ndim != 1:
+            return None
+        if sample_dim is None:
+            sample_dim = val.dims[0]
+        if val.dims[0] != sample_dim or sample_dim in dataset.dims:
+            return None
+        # Only 1D coordinates of a dimension of the variable, one per dimension
+        if var not in dataset.coords or dataset[var].ndim != 1:
+            return None
+        dim = dataset[var].dims[0]
+        if dim not in da_var.dims or dim in coord_dims.values():
+            return None
+        coord_dims[var] = dim
+        coord_values[var] = pd.Index(dataset[var].values)
+        method = interp_methods.get(var, interp_method) if var in interp_vars else "nearest"
+        if method == "linear":
+            linear_vars.append(var)
+        elif method == "nearest":
+            nearest_vars.append(var)
+        else:
+            return None
+    if not linear_vars:
+        return None
+    for dim, val in fixed_dims.items():
+        if dim in coord_dims.values() or dim not in da_var.dims:
+            return None
+        if isinstance(val, xr.DataArray) and val.dims != (sample_dim,):
+            return None
+        if not isinstance(val, (xr.DataArray, int, np.integer)):
+            return None
+
+    indexers = dict(fixed_dims)
+    for var in nearest_vars:
+        index = coord_values[var]
+        if not (index.is_monotonic_increasing or index.is_monotonic_decreasing):
+            return None
+        try:
+            positions = index.get_indexer(fixed_coords[var].values, method="nearest")
+        except (TypeError, ValueError):
+            return None
+        if (positions < 0).any():
+            return None
+        indexers[coord_dims[var]] = xr.DataArray(positions, dims=[sample_dim])
+
+    weights = []
+    for var in linear_vars:
+        index = coord_values[var]
+        coord = _coord_as_float(index.values)
+        target = _coord_as_float(fixed_coords[var].values)
+        if coord is None or target is None or coord.size < 2 or np.isnan(coord).any():
+            return None
+        if index.is_monotonic_increasing:
+            order = np.arange(coord.size)
+        elif index.is_monotonic_decreasing:
+            order = np.arange(coord.size)[::-1]
+        else:
+            return None
+        sorted_coord = coord[order]
+        lower = np.clip(np.searchsorted(sorted_coord, target, side="right") - 1, 0, coord.size - 2)
+        x0, x1 = sorted_coord[lower], sorted_coord[lower + 1]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            fraction = (target - x0) / (x1 - x0)
+        # Outside the coordinates (or a NaN target): NaN, as with interp()
+        outside = np.isnan(target) | (target < sorted_coord[0]) | (target > sorted_coord[-1])
+        fraction[outside] = np.nan
+        neighbor_dim = f"__neighbor_{var}"
+        indexers[coord_dims[var]] = xr.DataArray(
+            np.stack([order[lower], order[lower + 1]], axis=1),
+            dims=[sample_dim, neighbor_dim],
+        )
+        weights.append(
+            xr.DataArray(
+                np.stack([1 - fraction, fraction], axis=1),
+                dims=[sample_dim, neighbor_dim],
+            )
+        )
+
+    try:
+        data = da_var.isel(indexers)
+    except (IndexError, ValueError) as e:
+        raise exceptions.BadSelection(f"Data selection failed: {e}") from e
+
+    original_dtype = data.dtype
+    result = data.astype(np.float64) if np.issubdtype(original_dtype, np.number) else data
+    for weight in weights:
+        neighbor_dim = weight.dims[1]
+        # skipna=False: a NaN neighbor gives NaN, even with a zero weight
+        result = (result * weight).sum(dim=neighbor_dim, skipna=False)
+    if np.issubdtype(original_dtype, np.floating):
+        result = result.astype(original_dtype)
+
+    # Coordinates of the samples, as returned by interp()
+    result = result.drop_vars(
+        [c for c in result.coords if c in fixed_coords], errors="ignore"
+    )
+    return result.assign_coords({var: fixed_coords[var] for var in fixed_coords})
+
+
 def sel(
     dataset,
     variable,
@@ -378,6 +526,21 @@ def sel(
             and not (isinstance(val, np.ndarray) and val.dtype == dataset[var].dtype)
         ):
             fixed_coords[var] = np.array(val, dtype=dataset[var].dtype)
+
+    # Pointwise linear interpolation (e.g. probes): only the neighbors of each
+    # sample are read, instead of the whole interpolated dimensions
+    fast_result = _sel_pointwise_linear(
+        dataset,
+        variable,
+        fixed_coords,
+        fixed_dims,
+        interp_vars,
+        interp_method,
+        interp_methods,
+        interp_config,
+    )
+    if fast_result is not None:
+        return fast_result
 
     # Only monotonic variables can be used with sel(method='nearest')
     # so we need to separate variables

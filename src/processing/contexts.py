@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -64,6 +65,25 @@ class GridIndices:
     step_level: int = 1
 
 
+@lru_cache(maxsize=4096)
+def _parse_and_strip_tz(time_str):
+    """ISO string of a time, without time zone, or None for an open bound.
+
+    Cached: a multiple probe gives the same times for every point (e.g. the
+    whole time series of a dataset), and pd.to_datetime is slow on strings.
+    """
+    if time_str in ("..", "", None):
+        return None
+    try:
+        dt = pd.to_datetime(time_str)
+        if dt.tz is not None:
+            dt = dt.tz_localize(None)
+
+        return dt.isoformat()
+    except (ValueError, TypeError):
+        raise InvalidDatetimeFormat(time_str)
+
+
 @dataclass
 class TimeRange:
     start: str | None = None
@@ -90,20 +110,8 @@ class TimeRange:
             start_raw, end_raw = time_range, None
             has_time_range = False
 
-        def parse_and_strip_tz(time_str):
-            if time_str in ("..", "", None):
-                return None
-            try:
-                dt = pd.to_datetime(time_str)
-                if dt.tz is not None:
-                    dt = dt.tz_localize(None)
-
-                return dt.isoformat()
-            except (ValueError, TypeError):
-                raise InvalidDatetimeFormat(time_str)
-
-        start = parse_and_strip_tz(start_raw)
-        end = parse_and_strip_tz(end_raw)
+        start = _parse_and_strip_tz(start_raw)
+        end = _parse_and_strip_tz(end_raw)
 
         if start is None and end is None:
             has_time_range = False
