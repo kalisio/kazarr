@@ -46,6 +46,29 @@ class TestGeneral:
         # A leading slash is also accepted
         assert client.get("/datasets//general/sample/metadata").json()["id"] == "general/sample"
 
+    def test_s3_listings_are_not_cached(self):
+        # Directory listings must never be cached, otherwise each replica keeps
+        # the bucket tree it saw first and /datasets differs between replicas.
+        from src.utils.file import get_s3_filesystem
+
+        fs = get_s3_filesystem()
+        fs.dircache["bucket/datasets"] = [{"name": "bucket/datasets/a.zarr"}]
+
+        assert "bucket/datasets" not in fs.dircache
+        assert "bucket/datasets" not in get_s3_filesystem().dircache
+
+    def test_s3_filesystem_is_shared_by_threads(self):
+        # fsspec caches one instance per thread, each with its own S3 client
+        # (about 13 MB): new request threads made the memory grow forever.
+        from concurrent.futures import ThreadPoolExecutor
+
+        from src.utils.file import get_s3_filesystem
+
+        with ThreadPoolExecutor(4) as executor:
+            instances = list(executor.map(lambda _: get_s3_filesystem(), range(8)))
+
+        assert all(fs is get_s3_filesystem() for fs in instances)
+
     def test_list_datasets_with_search_path(self, client: TestClient):
         response = client.get("/datasets?search_path=/")
 

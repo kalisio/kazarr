@@ -421,6 +421,35 @@ class TestThresholdsParsing:
         with pytest.raises(exceptions.InvalidThresholds):
             resolve_thresholds(ThresholdRange(0, 1, 1e-6), None)
 
+    def test_parse_relative(self):
+        assert parse_thresholds(["3:15:5"], "relative") == ThresholdRange(3.0, 15.0, 5.0, "relative")
+        assert parse_thresholds(["3::5"], "relative") == ThresholdRange(3.0, None, 5.0, "relative")
+
+    @pytest.mark.parametrize("raw", [["::5"], [":15:5"], ["0"], ["0", "5"]])
+    def test_parse_relative_invalid(self, raw):
+        """min is required, and a list of values can't be relative."""
+        with pytest.raises(exceptions.InvalidThresholds):
+            parse_thresholds(raw, "relative")
+
+    def test_resolve_relative(self):
+        # Thresholds start from min, max is added
+        assert resolve_thresholds(ThresholdRange(3, 15, 5, "relative"), None) == [3, 8, 13, 15]
+        assert resolve_thresholds(ThresholdRange(3, 13, 5, "relative"), None) == [3, 8, 13]
+        assert resolve_thresholds(ThresholdRange(0.01, 0.3, 0.1, "relative"), None) == [
+            0.01, 0.11, 0.21, 0.3
+        ]
+        assert resolve_thresholds(ThresholdRange(-0.7, 0.2, 0.3, "relative"), None) == [
+            -0.7, -0.4, -0.1, 0.2
+        ]
+        # Same as absolute when min is a multiple of step
+        assert resolve_thresholds(ThresholdRange(0, 10, 3, "relative"), None) == [0, 3, 6, 9, 10]
+
+    def test_resolve_relative_max_from_data(self):
+        val = np.array([[273.4, 281.0], [np.nan, 296.2]])
+        # The data max (296.2) is not added
+        assert resolve_thresholds(ThresholdRange(271, None, 10, "relative"), val) == [271, 281, 291]
+        assert resolve_thresholds(ThresholdRange(300, None, 10, "relative"), val) == []
+
 
 @pytest.mark.Isoline
 class TestIsolineThresholdsRange:
@@ -476,6 +505,37 @@ class TestIsolineThresholdsRange:
         response = self.get(client, REGULAR, "thresholds=0.5&thresholds=abc")
         assert response.status_code == 400
         assert "INVALID_THRESHOLDS" in response.text
+
+    def test_range_relative(self, client: TestClient):
+        response = self.get(client, REGULAR, "thresholds=0.1:0.8:0.25&thresholds_mode=relative")
+        assert response.status_code == 200
+        assert list(response.json().keys()) == ["0.1", "0.35", "0.6", "0.8"]
+        absolute = self.get(client, REGULAR, "thresholds=0.1:0.8:0.25&thresholds_mode=absolute")
+        assert list(absolute.json().keys()) == ["0.1", "0.25", "0.5", "0.75", "0.8"]
+
+    def test_range_relative_max_from_data(self, client: TestClient):
+        """two_bumps values are in ]0, 1]: the data max is not added."""
+        response = self.get(client, REGULAR, "thresholds=0.1::0.4&thresholds_mode=relative")
+        assert response.status_code == 200
+        assert list(response.json().keys()) == ["0.1", "0.5", "0.9"]
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "thresholds=::0.25&thresholds_mode=relative",  # min required
+            "thresholds=:0.5:0.25&thresholds_mode=relative",
+            "thresholds=0.5&thresholds_mode=relative",  # list of values
+            "thresholds=0.25&thresholds=0.5&thresholds_mode=relative",
+        ],
+    )
+    def test_invalid_relative(self, client: TestClient, query):
+        response = self.get(client, REGULAR, query)
+        assert response.status_code == 400
+        assert "INVALID_THRESHOLDS" in response.text
+
+    def test_invalid_mode(self, client: TestClient):
+        response = self.get(client, REGULAR, "thresholds=0:1:0.5&thresholds_mode=foo")
+        assert response.status_code in (400, 422)
 
 
 @pytest.mark.Isoline

@@ -58,3 +58,9 @@ patch = ["subprocess"]
 
 [tool.ruff.lint]
 ignore = ["BLE001"]
+
+[tool.ruff.lint.per-file-ignores]
+# kazarr (conversion_tool) is imported after its insertion into sys.path
+"test/test_grib_inspect.py" = ["E402"]
+"test/test_grib_time_ranges.py" = ["E402"]
+"test/test_pipeline_processes.py" = ["E402"]
