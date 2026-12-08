@@ -615,6 +615,18 @@ class TestRegularGrid:
         assert r_false.json()["values"] == r_default.json()["values"]
         assert r_flag.json()["values"] != r_default.json()["values"]
 
+    def test_probe_barycentric_is_rejected(self, client: TestClient):
+        """Barycentric interpolation (in the triangles of the grid) is only
+        available for structured irregular grids."""
+        response = client.get(
+            f"/datasets/{DATASET_NAME}/probe?variables=Value&time=2026-01-02"
+            f"&lon={LON_START + LON_STEP / 3}&lat={LAT_START + LAT_STEP / 4}"
+            "&interp_spatial_method=barycentric"
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["error_code"] == "BAD_SELECTION"
+
     def test_probe_time_range(self, client: TestClient):
         """Probe with a time range returns a time series over the requested interval."""
         lon = LON_START
