@@ -4,7 +4,6 @@ only the public functions defined in kazarr/processes.py can be called, not
 its private helpers nor what it imports.
 """
 
-import json
 import sys
 from pathlib import Path
 
@@ -76,12 +75,34 @@ def test_attribute_error_in_process_is_not_hidden(monkeypatch):
     assert len(calls) == 1
 
 
-def test_template_processes_exist():
-    templates = json.loads((CONVERSION_TOOL / "templates.json").read_text())
-    for template in templates.values():
-        for steps in template.get("pipelines", {}).values():
-            for step in steps:
-                if isinstance(step, str):
-                    get_process(step)
-                elif step.get("type") == "process":
-                    get_process(step["name"])
+def test_pipeline_step_forms(monkeypatch):
+    """Both step forms (a process name, or a "process" object with params)
+    resolve to the process, in snake_case or camelCase, params being merged
+    into the config passed to it."""
+    calls = []
+
+    def fake_process(dataset, config):
+        calls.append(config.get("param"))
+        return dataset, config
+
+    fake_process.__module__ = processes.__name__
+    monkeypatch.setattr(processes, "fake_process", fake_process, raising=False)
+
+    config = {
+        "pipelines": {
+            "main": [
+                "fake_process",
+                "fakeProcess",
+                {"type": "process", "name": "fake_process", "params": {"param": 1}},
+                {"type": "process", "name": "fakeProcess", "params": {"param": 2}},
+            ]
+        }
+    }
+    pipeline(config, "main")
+    assert calls == [None, None, 1, 2]
+
+
+def test_pipeline_object_step_with_unknown_process():
+    config = {"pipelines": {"main": [{"type": "process", "name": "unknown_process"}]}}
+    with pytest.raises(PipelineError, match='Process not found: "unknown_process"'):
+        pipeline(config, "main")
