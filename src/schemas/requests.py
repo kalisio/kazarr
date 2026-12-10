@@ -5,6 +5,7 @@ from fastapi import Path, Query
 from pydantic import BaseModel, model_validator
 
 from src.exceptions import (
+    InvalidPolygon,
     MultiProbeBodyMissingPoint,
     PathDoesNotSupportTimeRanges,
     PathInvalidTimesLength,
@@ -313,4 +314,26 @@ class MultiProbeBody(BaseModel):
                 len(self.points),
             )
 
+        return self
+
+
+class ExtractPolygonBody(BaseModel):
+    """Body of the polygon extraction: `polygon` is a GeoJSON Polygon or
+    MultiPolygon geometry (holes allowed), or a Feature holding one."""
+
+    polygon: dict
+
+    @model_validator(mode="after")
+    def resolve_geometry(self) -> "ExtractPolygonBody":
+        polygon = self.polygon
+        if polygon.get("type") == "Feature":
+            polygon = polygon.get("geometry")
+            if not isinstance(polygon, dict):
+                raise InvalidPolygon("the Feature has no geometry.")
+        if polygon.get("type") not in ("Polygon", "MultiPolygon"):
+            raise InvalidPolygon(
+                "'polygon' must be a GeoJSON Polygon or MultiPolygon geometry, "
+                f"or a Feature holding one (got '{polygon.get('type')}')."
+            )
+        self.polygon = {"type": polygon["type"], "coordinates": polygon.get("coordinates")}
         return self

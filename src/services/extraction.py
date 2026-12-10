@@ -1,13 +1,16 @@
 import threading
+import warnings
 from typing import Any
 
+import dask
+import dask.array as dask_array
 import numpy as np
 import xarray as xr
 from fastapi import Request
 from loguru import logger as log
 
 from src import exceptions
-from src.processing import bbox, capabilities, interpolation, output
+from src.processing import bbox, capabilities, interpolation, output, polygon
 from src.processing.contexts import BBoxContext, MultiTimeRange, TimeRange
 from src.processing.polar import (
     POLAR_BILINEAR_METHOD,
@@ -142,6 +145,57 @@ def _reduce_time(da: xr.DataArray, dataset, time_var, method: str) -> xr.DataArr
     return reduced.drop_vars(scalar_time_coords, errors="ignore")
 
 
+def _reduce_space(
+    vals: np.ndarray, method: str, has_time_dimension: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Collapse the spatial (and level) axes of `vals` with the given method,
+    ignoring null values. Returns the reduced values (one per time step with a
+    time dimension, a scalar otherwise) and the number of values used.
+
+    `vals` may be a dask array: the reduction is then computed chunk by chunk,
+    the values never being all in memory at once."""
+    axes = tuple(range(1 if has_time_dimension else 0, vals.ndim))
+    xp = dask_array if isinstance(vals, dask_array.Array) else np
+    counts = xp.isfinite(vals).sum(axis=axes)
+    with warnings.catch_warnings():
+        # All-null time steps: NaN, without the "All-NaN slice" warnings
+        warnings.simplefilter("ignore", RuntimeWarning)
+        reduced = getattr(xp, f"nan{method}")(vals, axis=axes)
+        if xp is dask_array:
+            reduced, counts = dask.compute(reduced, counts)
+    reduced = np.where(counts > 0, reduced, np.nan)
+    return np.asarray(reduced), np.asarray(counts)
+
+
+def _selection_geometry(config: ExtractionConfig, bounding_box: BBoxContext):
+    """GeoJSON geometry of the selection of a spatially reduced extraction:
+    the polygon, or the bounding box when its 4 bounds are given, or None (the
+    whole grid)."""
+    if config.polygon is not None:
+        return config.polygon
+    bounds = (
+        bounding_box.lon_min,
+        bounding_box.lat_min,
+        bounding_box.lon_max,
+        bounding_box.lat_max,
+    )
+    if any(b is None for b in bounds):
+        return None
+    lon_min, lat_min, lon_max, lat_max = (float(b) for b in bounds)
+    return {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [lon_min, lat_min],
+                [lon_max, lat_min],
+                [lon_max, lat_max],
+                [lon_min, lat_max],
+                [lon_min, lat_min],
+            ]
+        ],
+    }
+
+
 def extract(
     request: Request,
     dataset_id: str,
@@ -162,7 +216,34 @@ def extract(
         cancel_event=cancel_event,
     )
 
+    spatial_reduce = config.spatial_reduce
+    if spatial_reduce is not None:
+        if spatial_reduce == "delta":
+            raise exceptions.InvalidSpatialReduce(
+                spatial_reduce,
+                "'delta' is only available for time_reduce. Use 'sum', 'mean', 'min' or 'max'.",
+            )
+        if format == "mesh":
+            raise exceptions.InvalidSpatialReduce(
+                spatial_reduce, "not available with format='mesh'."
+            )
+        # Every selected point is reduced: no decimation
+        config.resolution_limit = None
+
     bounding_box = BBoxContext.from_tuple(config.bbox)
+    # Polygon selection: its bounds act as the longitude / latitude bounding
+    # box (so that only that part of the grid is read), the points outside
+    # the polygon itself are masked once the coordinates are cropped.
+    selection_polygon = None
+    if config.polygon is not None:
+        selection_polygon = polygon.parse_polygon(config.polygon)
+        bounding_box = BBoxContext.from_tuple(
+            (
+                *polygon.polygon_bbox(selection_polygon),
+                bounding_box.level_min,
+                bounding_box.level_max,
+            )
+        )
     has_bb = bounding_box.has_bb
     has_bb_lon = bounding_box.has_bb_lon
     has_bb_lat = bounding_box.has_bb_lat
@@ -287,7 +368,19 @@ def extract(
     interp_spatial_params = config.interpolation.spatial.params or {}
     index_padding = interp_spatial_params.pop("index_padding", 2)
     spatial_padding = interp_spatial_params.pop("padding", 1.0)
-    if not has_bb:
+
+    needs_padding = (
+        has_bb
+        and spatial_reduce is None
+        and (
+            selection_polygon is None or format == "mesh" or mesh_tile_shape is not None
+        )
+    )
+
+    if not needs_padding:
+        # The padding only gives the mesh interpolation data around the selection:
+        # without a bounding box, or when the points outside are masked anyway
+        # (polygon, spatial reduction), reading them would be wasted.
         index_padding, spatial_padding = 0, 0.0
 
     # Also treat as 3D when a specific level is requested on an irregular grid:
@@ -428,10 +521,24 @@ def extract(
         vals_da = _reduce_time(vals_da, dataset, time_var, time_reduce)
         # The extraction is now based on a regular single-time.
         is_multi_time = False
+    # spatial_reduce: the values stay lazy (dask) until reduced, so that they
+    # are loaded and reduced chunk by chunk instead of all at once. The custom
+    # vertical interpolation of irregular levels needs them in memory.
+    lazy_reduce = spatial_reduce is not None and not (
+        has_irregular_level and level is not None
+    )
+
+    def _load(da_sel: xr.DataArray):
+        if lazy_reduce and isinstance(da_sel.data, dask_array.Array):
+            return da_sel.data
+        return da_sel.values
+
     if is_point_list:
         if resolution_limit is not None and n_points > resolution_limit:
             point_indices = point_indices[::step_row]
-        vals = np.atleast_1d(vals_da.values)
+        vals = _load(vals_da)
+        if vals.ndim == 0:
+            vals = vals.reshape(1)
         if is_multi_time:
             if vals.ndim == 1:
                 # Point selection collapsed spatial dimension for a single point.
@@ -442,36 +549,36 @@ def extract(
             vals = vals[point_indices]
     elif is_3d_grid and not is_regular_grid:
         if has_regular_level:
-            vals = vals_da[
+            vals = _load(vals_da[
                 ...,
                 level_min : level_max + 1 : step_level,
                 row_min : row_max + 1 : step_row,
                 col_min : col_max + 1 : step_col,
-            ].values
+            ])
         else:
-            vals = vals_da[
+            vals = _load(vals_da[
                 ...,
                 :,
                 row_min : row_max + 1 : step_row,
                 col_min : col_max + 1 : step_col,
-            ].values
+            ])
     elif is_3d_grid and is_regular_grid:
         if vals_da.ndim >= 3:
-            vals = vals_da[
+            vals = _load(vals_da[
                 level_min : level_max + 1 : step_level,
                 row_min : row_max + 1 : step_row,
                 col_min : col_max + 1 : step_col,
-            ].values
+            ])
         else:
-            vals = vals_da[
+            vals = _load(vals_da[
                 ..., row_min : row_max + 1 : step_row, col_min : col_max + 1 : step_col
-            ].values
+            ])
         # Transpose from (nz, ny, nx) → (nx, ny, nz) to match meshgrid(lons, lats, levels, indexing="ij")
         vals = vals.transpose(2, 1, 0)
     else:
-        vals = vals_da[
+        vals = _load(vals_da[
             ..., row_min : row_max + 1 : step_row, col_min : col_max + 1 : step_col
-        ].values
+        ])
         # Squeeze out a trailing size-1 level when doing 2D extraction from a dataset that has levels
         if not config.is_3d and vals.ndim >= 3 and vals.shape[-3] == 1:
             vals = vals.squeeze(axis=-3)
@@ -525,7 +632,11 @@ def extract(
 
     if has_bb:  # Only lat/lon
         mask_cropped = np.ones(lons.shape, dtype=bool)
-        if has_bb_lon:
+        if selection_polygon is not None:
+            # The polygon is within its bounding box, and its mask handles the
+            # longitude conventions and the antimeridian (see polygon_mask)
+            mask_cropped &= polygon.polygon_mask(selection_polygon, lons, lats)
+        elif has_bb_lon:
             bb_lon_min = (
                 bounding_box.lon_min if bounding_box.lon_min is not None else -np.inf
             )
@@ -533,7 +644,7 @@ def extract(
                 bounding_box.lon_max if bounding_box.lon_max is not None else np.inf
             )
             mask_cropped &= (lons >= bb_lon_min) & (lons <= bb_lon_max)
-        if has_bb_lat:
+        if has_bb_lat and selection_polygon is None:
             bb_lat_min = (
                 bounding_box.lat_min if bounding_box.lat_min is not None else -np.inf
             )
@@ -554,7 +665,8 @@ def extract(
                 levels, bounding_box
             )
 
-        if format != "mesh":
+        # (lazy_reduce: masked when reducing, see below)
+        if format != "mesh" and not lazy_reduce:
             if is_multi_time:
                 vals[:, ~mask_cropped] = np.nan
             else:
@@ -570,10 +682,11 @@ def extract(
         mask_cropped = bbox.apply_level_bounding_box_irregular_grid(
             levels, bounding_box
         )
-        if is_multi_time:
-            vals[:, ~mask_cropped] = np.nan
-        else:
-            vals[~mask_cropped] = np.nan
+        if not lazy_reduce:
+            if is_multi_time:
+                vals[:, ~mask_cropped] = np.nan
+            else:
+                vals[~mask_cropped] = np.nan
     else:
         mask_cropped = None
 
@@ -595,7 +708,48 @@ def extract(
         lats = lats[0]
         levels = None
         mask_cropped = np.isfinite(vals)
+        if selection_polygon is not None:
+            mask_cropped &= polygon.polygon_mask(selection_polygon, lons, lats)
         is_3d_grid = False
+
+    global_props = {"resolution_factor": {"row": step_row, "col": step_col}}
+    if is_multi_time:
+        global_props["times"] = time_values
+    if time_reduce is not None:
+        global_props["time_reduce"] = {
+            "method": time_reduce,
+            "start": str(time_reduce_times[0]),
+            "end": str(time_reduce_times[-1]),
+            "count": len(time_reduce_times),
+        }
+
+    if spatial_reduce is not None:
+        # Reduced on the native values (before any cell to point conversion),
+        # the points outside the selection being null at this stage.
+        step_logger.step_start(f"Reduce spatial dimensions ({spatial_reduce})")
+        if mask_cropped is not None and not np.all(mask_cropped):
+            # E.g. the level bounds without a spatial bounding box
+            xp = dask_array if isinstance(vals, dask_array.Array) else np
+            vals = xp.where(mask_cropped, vals, np.nan)
+        reduced, counts = _reduce_space(vals, spatial_reduce, is_multi_time)
+        if not np.any(counts):
+            raise exceptions.NoDataInSelection()
+        global_props["spatial_reduce"] = {
+            "method": spatial_reduce,
+            "count": counts.tolist(),
+        }
+        out = output.prepare_spatial_reduce_output(
+            variable,
+            reduced,
+            global_props,
+            var_props={variable: dataset[variable].attrs},
+            format=format,
+            geometry=_selection_geometry(config, bounding_box),
+        )
+        step_logger.step_start("Serialize output")
+        content = serialization.dumps(out)
+        step_logger.end()
+        return content
 
     cell_data = force_data_mapping != "vertices" and (
         force_data_mapping == "cells"
@@ -645,6 +799,12 @@ def extract(
                 is_3d=config.is_3d,
             )
         )
+        if selection_polygon is not None:
+            # The mesh is interpolated on a new grid covering the bounding box
+            mask_cropped = mask_cropped & np.broadcast_to(
+                polygon.polygon_mask(selection_polygon, lons, lats),
+                mask_cropped.shape,
+            )
 
     # For irregular grids with a regular vertical coordinate,
     # we need to broadcast the 2D lon/lat arrays and 1D level array to 3D arrays
@@ -685,17 +845,6 @@ def extract(
 
     if levels_cropped is None and level is not None:
         levels_cropped = level
-
-    global_props = {"resolution_factor": {"row": step_row, "col": step_col}}
-    if is_multi_time:
-        global_props["times"] = time_values
-    if time_reduce is not None:
-        global_props["time_reduce"] = {
-            "method": time_reduce,
-            "start": str(time_reduce_times[0]),
-            "end": str(time_reduce_times[-1]),
-            "count": len(time_reduce_times),
-        }
 
     if format == "mesh":
         step_logger.step_start("Prepare output (mesh)")

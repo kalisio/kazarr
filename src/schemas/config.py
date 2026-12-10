@@ -77,12 +77,46 @@ TimeReduceMethod = Literal["delta", "sum", "mean", "min", "max"]
 
 class ExtractionConfig(BaseModel):
     bbox: tuple[float | None, ...] | None = None
+    # GeoJSON Polygon or MultiPolygon geometry: only the points inside are kept
+    polygon: dict[str, Any] | None = None
     is_3d: bool = False
     time_reduce: TimeReduceMethod | None = None
+    # Reduction of the selected points into a single value (per time step).
+    # Same methods as time_reduce, 'delta' is rejected (see extraction.extract).
+    spatial_reduce: TimeReduceMethod | None = None
     as_dims: list[str] | None = Field(default_factory=list)
     resolution_limit: float | None = None
     mesh: MeshConfig = Field(default_factory=MeshConfig)
     interpolation: InterpolationConfig = Field(default_factory=InterpolationConfig)
+
+    def __repr_args__(self):
+        # The config is logged (performance logs): summarize the polygon
+        # instead of dumping all its coordinates.
+        for name, value in super().__repr_args__():
+            if name == "polygon" and value is not None:
+                value = _summarize_geometry(value)
+            yield name, value
+
+
+def _summarize_geometry(geometry: dict[str, Any]) -> str:
+    """'<type>(<n> ring(s), <n> vertices)', e.g. 'Polygon(2 rings, 42 vertices)'."""
+
+    def rings(coordinates, depth):
+        # Polygon: list of rings (depth 1), MultiPolygon: list of polygons (depth 2)
+        if not isinstance(coordinates, list):
+            return []
+        if depth == 1:
+            return [r for r in coordinates if isinstance(r, list)]
+        return [r for c in coordinates for r in rings(c, depth - 1)]
+
+    geometry_type = geometry.get("type", "?")
+    all_rings = rings(geometry.get("coordinates"), 2 if geometry_type == "MultiPolygon" else 1)
+    vertices = sum(len(r) for r in all_rings)
+    summary = f"{len(all_rings)} ring{'s' if len(all_rings) != 1 else ''}, {vertices} vertices"
+    if geometry_type == "MultiPolygon":
+        parts = len(geometry.get("coordinates") or [])
+        summary = f"{parts} part{'s' if parts != 1 else ''}, " + summary
+    return f"{geometry_type}({summary})"
 
 
 class MeshExtractionConfig(ExtractionConfig):

@@ -361,6 +361,49 @@ def prepare_geojson_output(
     }
 
 
+def prepare_spatial_reduce_output(
+    variable,
+    reduced,
+    global_props,
+    var_props=None,
+    format="raw",
+    geometry=None,
+):
+    """Output of a spatially reduced extraction: one value per time step (or a
+    single value), null where no point had a value.
+
+    - raw: `values` holds the value(s), `shape` is [] or [n_times],
+    - geojson: a single Feature whose geometry is the selection (polygon,
+      bounding box, or null for the whole grid).
+    """
+    reduced = np.asarray(reduced, dtype=float)
+    values = np.where(np.isnan(reduced), None, reduced).tolist()
+    valid = reduced[~np.isnan(reduced)]
+    props = dict((var_props or {}).get(variable, {}))
+    if valid.size:
+        props["bounds"] = {"min": float(valid.min()), "max": float(valid.max())}
+    out_props = {variable: props}
+
+    if format == "geojson":
+        return {
+            "type": "FeatureCollection",
+            "properties": {**global_props, "variables": out_props},
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": geometry,
+                    "properties": {"id": 0, variable: values},
+                }
+            ],
+        }
+    return {
+        "shape": list(reduced.shape),
+        **global_props,
+        "variables": out_props,
+        "values": {variable: values},
+    }
+
+
 def prepare_series_output(
     var_names,
     group_data,

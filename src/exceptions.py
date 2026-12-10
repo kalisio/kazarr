@@ -166,6 +166,29 @@ class BadSelection(UserInputBasedException):
         super().__init__("BAD_SELECTION", message)
 
 
+class InvalidPolygon(UserInputBasedException):
+    def __init__(self, reason):
+        super().__init__("INVALID_POLYGON", f"Invalid polygon: {reason}")
+
+
+class PolygonWithBoundingBox(UserInputBasedException):
+    def __init__(self):
+        super().__init__(
+            "POLYGON_WITH_BOUNDING_BOX",
+            "A polygon cannot be combined with a longitude / latitude bounding box "
+            "(lon_min, lat_min, lon_max, lat_max). The level bounds (level_min, level_max) can still be used.",
+        )
+
+
+class InvalidSpatialReduce(UserInputBasedException):
+    def __init__(self, method, reason):
+        super().__init__(
+            "INVALID_SPATIAL_REDUCE",
+            f"'spatial_reduce={method}': {reason}",
+            {"spatial_reduce": method},
+        )
+
+
 class RequestCancelled(Exception):
     def __init__(self, message="Request was cancelled by the client"):
         super().__init__(message)
