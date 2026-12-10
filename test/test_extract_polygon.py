@@ -20,8 +20,8 @@ from test_barycentric import nodes, write_and_convert
 import utils
 from src import exceptions
 from src.processing import bbox as bbox_module
-from src.schemas.config import ExtractionConfig
 from src.processing import polygon as poly
+from src.schemas.config import ExtractionConfig
 from src.services import extraction
 
 TMP_FOLDER = os.environ.get("TEST_TMP_FOLDER", "test/tests_tmp")
