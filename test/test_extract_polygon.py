@@ -324,6 +324,109 @@ class TestExtractPolygonRegularGrid:
         assert response.status_code == 200
         assert len(non_null(response.json()["values"]["Value"])) == 9
 
+    # inside_only (default): a list of the points inside, like the irregular
+    # grids, instead of the grid of the bounding box with nulls (inside_only=false)
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "variable=Value&time=2026-01-02",
+            "variable=Value",  # all times
+            "variable=Value&time=2026-01-01/2026-01-03&time_reduce=mean",
+        ],
+    )
+    def test_inside_only_by_default(self, client: TestClient, query):
+        triangle = polygon(
+            [[10.05, 45.05], [11.55, 45.05], [11.55, 46.05], [10.05, 45.05]]
+        )
+        grid = self.extract(client, {"polygon": triangle}, query=query + "&inside_only=false").json()
+        response = self.extract(client, {"polygon": triangle}, query=query)
+        assert response.json() == self.extract(
+            client, {"polygon": triangle}, query=query + "&inside_only=true"
+        ).json()
+        assert response.status_code == 200
+        data = response.json()
+
+        lons = np.array(grid["longitudes"], dtype=float)
+        lats = np.array(grid["latitudes"], dtype=float)
+        inside = poly.polygon_mask(poly.parse_polygon(triangle), lons, lats)
+        assert 0 < inside.sum() < LONS * LATS
+        # (times, points) with one list of values per time
+        assert data["shape"][-1] == int(inside.sum())
+        np.testing.assert_allclose(data["longitudes"], lons[inside])
+        np.testing.assert_allclose(data["latitudes"], lats[inside])
+
+        grid_values = grid["values"]["Value"]
+        values = data["values"]["Value"]
+        if isinstance(grid_values[0], list):  # one list of values per time
+            assert len(values) == len(grid_values)
+            for step, grid_step in zip(values, grid_values, strict=True):
+                np.testing.assert_allclose(as_float(step), as_float(grid_step)[inside])
+        else:
+            np.testing.assert_allclose(as_float(values), as_float(grid_values)[inside])
+        assert None not in np.ravel(values).tolist()
+
+    def test_inside_only_bounding_box(self, client: TestClient):
+        """The bounding box of the GET extraction: no padding rows / columns."""
+        query = (
+            "variable=Value&time=2026-01-02"
+            "&lon_min=10.25&lon_max=10.55&lat_min=45.25&lat_max=45.55"
+        )
+        grid = client.get(f"/datasets/{REGULAR_NAME}/extract?{query}&inside_only=false").json()
+        assert len(grid["shape"]) == 2
+        assert len(non_null(grid["values"]["Value"])) == 9
+        assert None in grid["values"]["Value"]  # padding rows / columns
+        response = client.get(f"/datasets/{REGULAR_NAME}/extract?{query}")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["shape"] == [9]
+        assert len(data["values"]["Value"]) == 9
+        assert None not in data["values"]["Value"]
+        assert sorted(non_null(grid["values"]["Value"])) == sorted(data["values"]["Value"])
+        assert all(10.25 < lon < 10.55 for lon in data["longitudes"])
+        assert all(45.25 < lat < 45.55 for lat in data["latitudes"])
+
+    def test_inside_only_geojson(self, client: TestClient):
+        response = self.extract(
+            client,
+            {"polygon": polygon(square(10.25, 45.25, 10.55, 45.55))},
+            query="variable=Value&time=2026-01-02&format=geojson",
+        )
+        assert response.status_code == 200
+        features = response.json()["features"]
+        assert len(features) == 9
+        assert all(f["properties"]["Value"] is not None for f in features)
+
+    def test_inside_only_cells(self, client: TestClient):
+        """Data on cells: the points (cell corners) of the converted grid that
+        are inside the polygon."""
+        body = {"polygon": polygon(square(10.25, 45.25, 10.55, 45.55))}
+        query = "variable=Value&time=2026-01-02&mesh_data_mapping=cells"
+        response = self.extract(client, body, query=query)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["shape"] == [len(data["longitudes"])]
+        assert len(data["longitudes"]) > 0
+        assert all(10.25 <= lon <= 10.55 for lon in data["longitudes"])
+        assert all(45.25 <= lat <= 45.55 for lat in data["latitudes"])
+
+    def test_mesh_keeps_the_whole_grid_by_default(self, client: TestClient):
+        response = self.extract(
+            client,
+            {"polygon": polygon(square(10.25, 45.25, 10.55, 45.55))},
+            query="variable=Value&time=2026-01-02&format=mesh",
+        )
+        assert response.status_code == 200
+
+    def test_inside_only_rejected_with_mesh(self, client: TestClient):
+        response = self.extract(
+            client,
+            {"polygon": polygon(square(10.25, 45.25, 10.55, 45.55))},
+            query="variable=Value&time=2026-01-02&format=mesh&inside_only=true",
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"]["error_code"] == "BAD_SELECTION"
+
     def test_geojson(self, client: TestClient):
         response = self.extract(
             client,

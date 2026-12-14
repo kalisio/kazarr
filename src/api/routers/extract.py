@@ -42,6 +42,16 @@ class ExtractParams:
             "'min', 'max', over the non-null values. 'delta' is not supported. Not available with format='mesh'."
         ),
     )
+    inside_only: bool | None = Query(
+        None,
+        description=(
+            "If True (default, except with format='mesh'), only the points inside the selection (bounding box "
+            "or polygon) are returned, as a list of points (`shape` is then the number of points, after the "
+            "number of times if any), whatever the type of grid. If False, a regular grid returns the whole grid "
+            "of the bounding box (`shape` is [rows, columns]), with null values outside the selection. "
+            "No effect without a bounding box or a polygon. Not available with format='mesh'."
+        ),
+    )
 
 
 def _build_config(
@@ -77,6 +87,7 @@ def _build_config(
         "is_3d": params.is_3d,
         "time_reduce": params.time_reduce,
         "spatial_reduce": params.spatial_reduce,
+        "inside_only": params.inside_only,
         "as_dims": base.as_dims,
         "resolution_limit": params.resolution_limit,
         "mesh": {

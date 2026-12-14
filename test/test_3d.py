@@ -203,6 +203,39 @@ class TestRegularGrid3D:
         # 2 levels × LATS × LONS
         assert len(data["values"]["Value"]) == 2 * LATS * LONS
 
+    def test_extract_3d_inside_only(self, client: TestClient):
+        """inside_only (default) on a 3D volume: the points of every level inside the
+        longitude / latitude bounding box, aligned with their values."""
+        query = (
+            f"/datasets/{DATASET_REGULAR}/extract?variable=Value&time=2026-01-01&is_3d=true"
+            "&lon_min=2.75&lon_max=3.75&lat_min=43.75&lat_max=44.75"
+        )
+        grid = client.get(query + "&inside_only=false").json()
+        assert None in grid["values"]["Value"]  # padding outside the bounding box
+        response = client.get(query)
+        assert response.status_code == 200
+        data = response.json()
+        values = data["values"]["Value"]
+        # 2 longitudes x 2 latitudes x every level
+        assert len(values) == 2 * 2 * LEVELS
+        assert data["shape"] == [len(values)]
+        assert len(data["longitudes"]) == len(data["latitudes"]) == len(data["levels"]) == len(values)
+        assert None not in values
+        assert all(2.75 < lon < 3.75 for lon in data["longitudes"])
+        assert all(43.75 < lat < 44.75 for lat in data["latitudes"])
+        assert sorted(set(data["levels"])) == [LEVEL_START + i * LEVEL_STEP for i in range(LEVELS)]
+        # Same (lon, lat, level) -> value as in the grid output
+        expected = {
+            (lon, lat, level): value
+            for lon, lat, level, value in zip(
+                grid["longitudes"], grid["latitudes"], grid["levels"], grid["values"]["Value"], strict=True
+            )
+        }
+        for lon, lat, level, value in zip(
+            data["longitudes"], data["latitudes"], data["levels"], values, strict=True
+        ):
+            assert expected[(lon, lat, level)] == value
+
     def test_extract_3d_level_and_bbox_conflicts(self, client: TestClient):
         """Specifying level along with level_min and level_max should return only the specified level, even if it is outside of level_min/level_max range."""
         level_min = LEVEL_START + LEVEL_STEP

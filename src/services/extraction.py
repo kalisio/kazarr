@@ -196,6 +196,23 @@ def _selection_geometry(config: ExtractionConfig, bounding_box: BBoxContext):
     }
 
 
+def _lonlat_selection_mask(lons, lats, selection_polygon, bounding_box: BBoxContext):
+    """Whether each point is inside the polygon, or else inside the longitude /
+    latitude bounds of the bounding box (a missing bound does not restrict)."""
+    if selection_polygon is not None:
+        return polygon.polygon_mask(selection_polygon, lons, lats)
+    mask = np.ones(np.shape(lons), dtype=bool)
+    for coords, low, high in (
+        (lons, bounding_box.lon_min, bounding_box.lon_max),
+        (lats, bounding_box.lat_min, bounding_box.lat_max),
+    ):
+        if low is not None:
+            mask &= coords >= low
+        if high is not None:
+            mask &= coords <= high
+    return mask
+
+
 def extract(
     request: Request,
     dataset_id: str,
@@ -229,6 +246,13 @@ def extract(
             )
         # Every selected point is reduced: no decimation
         config.resolution_limit = None
+    # Same output for every type of grid: the points inside the selection.
+    # A mesh needs the whole grid.
+    inside_only = config.inside_only if config.inside_only is not None else format != "mesh"
+    if inside_only and format == "mesh":
+        raise exceptions.BadSelection(
+            "'inside_only' is not available with format='mesh': a mesh needs the whole grid."
+        )
 
     bounding_box = BBoxContext.from_tuple(config.bbox)
     # Polygon selection: its bounds act as the longitude / latitude bounding
@@ -818,15 +842,29 @@ def extract(
         if mask_cropped is not None:
             mask_cropped = np.broadcast_to(mask_cropped[np.newaxis, :, :], (nk, nj, ni))
 
+    if (
+        inside_only
+        and is_regular_grid
+        and mask_cropped is not None
+        and mask_cropped.shape != lons.shape
+    ):
+        # The grid changed after masking (data on cells converted to points):
+        # select its new points with the longitude / latitude selection
+        mask_cropped = _lonlat_selection_mask(
+            lons, lats, selection_polygon, bounding_box
+        )
+
     # Crop irregular grids to the bounding box after interpolation to avoid returning huge arrays with mostly NaNs when a tight bbox is applied on a sparse grid (e.g. Z-bounding box on an irregular grid with few vertical levels)
-    if not is_regular_grid and mask_cropped is not None:
-        # As vals can have been squeezed to 2D if "level" was only a single level
-        # we need to do the same with lons and lats
-        lons = lons.squeeze()
-        lats = lats.squeeze()
-        vals = vals.squeeze()
-        levels = levels.squeeze() if levels is not None else None
-        mask_cropped = mask_cropped.squeeze()
+    # (regular grids too with inside_only: a list of points instead of a grid)
+    if (not is_regular_grid or inside_only) and mask_cropped is not None:
+        if not is_regular_grid:
+            # As vals can have been squeezed to 2D if "level" was only a single level
+            # we need to do the same with lons and lats
+            lons = lons.squeeze()
+            lats = lats.squeeze()
+            vals = vals.squeeze()
+            levels = levels.squeeze() if levels is not None else None
+            mask_cropped = mask_cropped.squeeze()
 
         lons_cropped = lons[mask_cropped]
         lats_cropped = lats[mask_cropped]

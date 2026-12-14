@@ -84,6 +84,10 @@ class ExtractionConfig(BaseModel):
     # Reduction of the selected points into a single value (per time step).
     # Same methods as time_reduce, 'delta' is rejected (see extraction.extract).
     spatial_reduce: TimeReduceMethod | None = None
+    # Only the points inside the selection are returned (as a list of points),
+    # instead of the grid of the bounding box with nulls outside.
+    # None: True, except with format='mesh' (see extraction.extract)
+    inside_only: bool | None = None
     as_dims: list[str] | None = Field(default_factory=list)
     resolution_limit: float | None = None
     mesh: MeshConfig = Field(default_factory=MeshConfig)
