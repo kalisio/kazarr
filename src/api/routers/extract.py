@@ -55,7 +55,7 @@ class ExtractParams:
 
 
 def _build_config(
-    base: models.MeshFormatParams,
+    base: models.MultipleVariablesMeshFormatParams,
     bbox: models.BBoxParams,
     time: models.TimeParams,
     mesh: models.MeshParams,
@@ -71,9 +71,6 @@ def _build_config(
     interp_spatial_params = spatial_interp.interp_spatial_params
     if interp_spatial_params is not None and ":" in interp_spatial_params:
         interp_spatial_params = parse_query_dict(interp_spatial_params)
-
-    if base.variable is None:
-        raise exceptions.MissingQueryParameter("variable")
 
     return {
         "bbox": (
@@ -112,9 +109,24 @@ def _build_config(
     }
 
 
+def _requested_variables(base: models.MultipleVariablesMeshFormatParams) -> list[str]:
+    """The variables to extract: `variable`, or the list `variables` (e.g. the
+    u and v components of the wind), not both."""
+    if base.variable is None and not base.variables:
+        raise exceptions.MissingQueryParameter("variable")
+    if base.variable is not None and base.variables:
+        raise exceptions.UserInputBasedException(
+            "INVALID_QUERY_PARAMETERS",
+            "Cannot specify both 'variable' and 'variables' parameters.",
+        )
+    variables = [base.variable] if base.variable is not None else base.variables
+    # Duplicates removed, order kept
+    return list(dict.fromkeys(variables))
+
+
 async def _run_extract(
     request: Request,
-    base: models.MeshFormatParams,
+    base: models.MultipleVariablesMeshFormatParams,
     time: models.TimeParams,
     params: ExtractParams,
     config: dict,
@@ -126,7 +138,7 @@ async def _run_extract(
             extraction.extract,
             request,
             base.dataset,
-            base.variable,
+            _requested_variables(base),
             time_range=time.time,
             level=params.level,
             format=base.format,
@@ -143,13 +155,16 @@ async def _run_extract(
     summary="Get data at a specific time",
     description="Values of a variable over an area, at a time or over a time range "
     "(possibly reduced to a single field with `time_reduce`), as raw arrays, GeoJSON or mesh. "
+    "Several variables defined on the same grid (e.g. the u and v components of the wind) can be extracted "
+    "together with the repeated `variables` parameter: they share the coordinates of the result, "
+    "each one having its own values. "
     "Restrict the area with the bounding box to limit the size of the result. "
     "Use listDatasets to get the names of the datasets and getDatasetMetadata to get the names of their variables, dimensions and time bounds.",
     operation_id="extractData",
 )
 async def extract_data(
     request: Request,
-    base: Annotated[models.MeshFormatParams, Depends()],
+    base: Annotated[models.MultipleVariablesMeshFormatParams, Depends()],
     bbox: Annotated[models.BBoxParams, Depends()],
     time: Annotated[models.TimeParams, Depends()],
     mesh: Annotated[models.MeshParams, Depends()],
@@ -173,7 +188,7 @@ async def extract_data(
 )
 async def extract_data_in_polygon(
     request: Request,
-    base: Annotated[models.MeshFormatParams, Depends()],
+    base: Annotated[models.MultipleVariablesMeshFormatParams, Depends()],
     bbox: Annotated[models.BBoxParams, Depends()],
     time: Annotated[models.TimeParams, Depends()],
     mesh: Annotated[models.MeshParams, Depends()],

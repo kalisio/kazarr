@@ -216,20 +216,28 @@ def _lonlat_selection_mask(lons, lats, selection_polygon, bounding_box: BBoxCont
 def extract(
     request: Request,
     dataset_id: str,
-    variable: str,
+    variables: str | list[str],
     time_range: str | None = None,
     level: float | None = None,
     format: str = "raw",
     config: dict[str, Any] | ExtractionConfig | None = None,
     cancel_event: threading.Event | None = None,
 ) -> bytes:
-    """Extract data and return it serialized as JSON bytes."""
+    """Extract data and return it serialized as JSON bytes.
+
+    Several variables can be extracted at once (e.g. the u and v components of
+    the wind) when they are defined on the same grid: the selection, the
+    coordinates and the interpolation weights are computed once, each variable
+    having its own values."""
     if not isinstance(config, ExtractionConfig):
         config = ExtractionConfig.model_validate(config or {})
+    variables = [variables] if isinstance(variables, str) else list(variables)
+    # The reference variable: dimensions and vertical coordinate of the grid
+    variable = variables[0]
 
     step_logger = StepLoggerAndAborter(
         "extract",
-        parameters=(dataset_id, variable, time_range, level, format, config),
+        parameters=(dataset_id, variables, time_range, level, format, config),
         cancel_event=cancel_event,
     )
 
@@ -280,11 +288,18 @@ def extract(
     )
     interp_vars = config.interpolation.vars.items
 
-    if variable not in dataset:
-        raise exceptions.VariableNotFound([variable])
+    not_found = [var for var in variables if var not in dataset]
+    if not_found:
+        raise exceptions.VariableNotFound(not_found)
 
     lon_var, lat_var = dgets(dataset_config, [LON_VARIABLE_KEY, LAT_VARIABLE_KEY])
     level_var = get_level_var(dataset, dataset_config, variable)
+    for other_var in variables[1:]:
+        # Same grid required: the coordinates and the selection are shared
+        if dataset[other_var].dims != dataset[variable].dims or (
+            get_level_var(dataset, dataset_config, other_var) != level_var
+        ):
+            raise exceptions.IncompatibleVariables(variable, other_var)
     missing_vars = []
     if has_bb_lon and lon_var is None:
         raise exceptions.MissingConfigurationElement(LON_VARIABLE_KEY)
@@ -524,94 +539,107 @@ def extract(
         n_points if is_point_list else 0,
     )
 
-    step_logger.step_start("Load variable values")
     methods = {}
     for var in spatial_interp_vars if spatial_interp_vars is not None else []:
         methods[var] = interp_spatial_method
     for var in interp_vars:
         methods[var] = interp_vars_method
-    vals_da = sel(
-        dataset,
-        variable,
-        fixed_coords,
-        fixed_dims,
-        interp_vars=interp_vars
-        + (spatial_interp_vars if spatial_interp_vars is not None else []),
-        interp_methods=methods,
-        interp_config=interp_vars_params,
-    )
-    if time_reduce is not None:
-        step_logger.step_start(f"Reduce time dimension ({time_reduce})")
-        vals_da = _reduce_time(vals_da, dataset, time_var, time_reduce)
-        # The extraction is now based on a regular single-time.
-        is_multi_time = False
     # spatial_reduce: the values stay lazy (dask) until reduced, so that they
     # are loaded and reduced chunk by chunk instead of all at once. The custom
     # vertical interpolation of irregular levels needs them in memory.
     lazy_reduce = spatial_reduce is not None and not (
         has_irregular_level and level is not None
     )
+    if is_point_list and resolution_limit is not None and n_points > resolution_limit:
+        point_indices = point_indices[::step_row]
 
     def _load(da_sel: xr.DataArray):
         if lazy_reduce and isinstance(da_sel.data, dask_array.Array):
             return da_sel.data
         return da_sel.values
 
-    if is_point_list:
-        if resolution_limit is not None and n_points > resolution_limit:
-            point_indices = point_indices[::step_row]
-        vals = _load(vals_da)
-        if vals.ndim == 0:
-            vals = vals.reshape(1)
-        if is_multi_time:
-            if vals.ndim == 1:
-                # Point selection collapsed spatial dimension for a single point.
-                vals = vals[:, np.newaxis]
+    def _load_values(var: str):
+        """Values of `var` in the selection, and whether a size-1 level axis was
+        squeezed out (the same for every variable, all sharing the grid)."""
+        vals_da = sel(
+            dataset,
+            var,
+            fixed_coords,
+            fixed_dims,
+            interp_vars=interp_vars
+            + (spatial_interp_vars if spatial_interp_vars is not None else []),
+            interp_methods=methods,
+            interp_config=interp_vars_params,
+        )
+        if time_reduce is not None:
+            step_logger.step_start(f"Reduce time dimension ({time_reduce}) of {var}")
+            vals_da = _reduce_time(vals_da, dataset, time_var, time_reduce)
+        squeezed = False
+        if is_point_list:
+            vals = _load(vals_da)
+            if vals.ndim == 0:
+                vals = vals.reshape(1)
+            if is_multi_time and time_reduce is None:
+                if vals.ndim == 1:
+                    # Point selection collapsed spatial dimension for a single point.
+                    vals = vals[:, np.newaxis]
+                else:
+                    vals = vals[:, point_indices]
             else:
-                vals = vals[:, point_indices]
-        else:
-            vals = vals[point_indices]
-    elif is_3d_grid and not is_regular_grid:
-        if has_regular_level:
-            vals = _load(vals_da[
-                ...,
-                level_min : level_max + 1 : step_level,
-                row_min : row_max + 1 : step_row,
-                col_min : col_max + 1 : step_col,
-            ])
-        else:
-            vals = _load(vals_da[
-                ...,
-                :,
-                row_min : row_max + 1 : step_row,
-                col_min : col_max + 1 : step_col,
-            ])
-    elif is_3d_grid and is_regular_grid:
-        if vals_da.ndim >= 3:
-            vals = _load(vals_da[
-                level_min : level_max + 1 : step_level,
-                row_min : row_max + 1 : step_row,
-                col_min : col_max + 1 : step_col,
-            ])
+                vals = vals[point_indices]
+        elif is_3d_grid and not is_regular_grid:
+            if has_regular_level:
+                vals = _load(vals_da[
+                    ...,
+                    level_min : level_max + 1 : step_level,
+                    row_min : row_max + 1 : step_row,
+                    col_min : col_max + 1 : step_col,
+                ])
+            else:
+                vals = _load(vals_da[
+                    ...,
+                    :,
+                    row_min : row_max + 1 : step_row,
+                    col_min : col_max + 1 : step_col,
+                ])
+        elif is_3d_grid and is_regular_grid:
+            if vals_da.ndim >= 3:
+                vals = _load(vals_da[
+                    level_min : level_max + 1 : step_level,
+                    row_min : row_max + 1 : step_row,
+                    col_min : col_max + 1 : step_col,
+                ])
+            else:
+                vals = _load(vals_da[
+                    ..., row_min : row_max + 1 : step_row, col_min : col_max + 1 : step_col
+                ])
+            # Transpose from (nz, ny, nx) → (nx, ny, nz) to match meshgrid(lons, lats, levels, indexing="ij")
+            vals = vals.transpose(2, 1, 0)
         else:
             vals = _load(vals_da[
                 ..., row_min : row_max + 1 : step_row, col_min : col_max + 1 : step_col
             ])
-        # Transpose from (nz, ny, nx) → (nx, ny, nz) to match meshgrid(lons, lats, levels, indexing="ij")
-        vals = vals.transpose(2, 1, 0)
-    else:
-        vals = _load(vals_da[
-            ..., row_min : row_max + 1 : step_row, col_min : col_max + 1 : step_col
-        ])
-        # Squeeze out a trailing size-1 level when doing 2D extraction from a dataset that has levels
-        if not config.is_3d and vals.ndim >= 3 and vals.shape[-3] == 1:
-            vals = vals.squeeze(axis=-3)
-            lons_vals_in = lons_vals_in.squeeze(axis=-3)
-            lats_vals_in = lats_vals_in.squeeze(axis=-3)
-            lons_vals = lons_vals.squeeze(axis=-3)
-            lats_vals = lats_vals.squeeze(axis=-3)
-            levels_da = levels_da.squeeze(axis=-3) if levels_da is not None else None
-    vals = vals.astype(float)
+            # Squeeze out a trailing size-1 level when doing 2D extraction from a dataset that has levels
+            if not config.is_3d and vals.ndim >= 3 and vals.shape[-3] == 1:
+                vals = vals.squeeze(axis=-3)
+                squeezed = True
+        return vals.astype(float), squeezed
+
+    vals_list = []
+    squeezed = False
+    for var in variables:
+        step_logger.step_start(f"Load variable values ({var})")
+        vals, squeezed = _load_values(var)
+        vals_list.append(vals)
+    if time_reduce is not None:
+        # The extraction is now based on a regular single-time.
+        is_multi_time = False
+    if squeezed:
+        lons_vals_in = lons_vals_in.squeeze(axis=-3)
+        lats_vals_in = lats_vals_in.squeeze(axis=-3)
+        lons_vals = lons_vals.squeeze(axis=-3)
+        lats_vals = lats_vals.squeeze(axis=-3)
+        levels_da = levels_da.squeeze(axis=-3) if levels_da is not None else None
 
     step_logger.step_start("Crop latitude and longitude")
     lons_1d, lats_1d = None, None
@@ -691,10 +719,11 @@ def extract(
 
         # (lazy_reduce: masked when reducing, see below)
         if format != "mesh" and not lazy_reduce:
-            if is_multi_time:
-                vals[:, ~mask_cropped] = np.nan
-            else:
-                vals[~mask_cropped] = np.nan
+            for vals in vals_list:
+                if is_multi_time:
+                    vals[:, ~mask_cropped] = np.nan
+                else:
+                    vals[~mask_cropped] = np.nan
     elif (
         is_3d_grid
         and not is_regular_grid
@@ -707,10 +736,11 @@ def extract(
             levels, bounding_box
         )
         if not lazy_reduce:
-            if is_multi_time:
-                vals[:, ~mask_cropped] = np.nan
-            else:
-                vals[~mask_cropped] = np.nan
+            for vals in vals_list:
+                if is_multi_time:
+                    vals[:, ~mask_cropped] = np.nan
+                else:
+                    vals[~mask_cropped] = np.nan
     else:
         mask_cropped = None
 
@@ -725,13 +755,17 @@ def extract(
         step_logger.step_start(
             f"Irregular 3D grid: vertical level {irregular_level_method} selection"
         )
-        vals = interpolation.interpolate_level_irregular_grid(
-            vals, levels, level, method=irregular_level_method
-        )
+        vals_list = [
+            interpolation.interpolate_level_irregular_grid(
+                vals, levels, level, method=irregular_level_method
+            )
+            for vals in vals_list
+        ]
         lons = lons[0]
         lats = lats[0]
         levels = None
-        mask_cropped = np.isfinite(vals)
+        # A point is kept when at least one of the variables has a value
+        mask_cropped = interpolation.any_finite(vals_list)
         if selection_polygon is not None:
             mask_cropped &= polygon.polygon_mask(selection_polygon, lons, lats)
         is_3d_grid = False
@@ -751,22 +785,33 @@ def extract(
         # Reduced on the native values (before any cell to point conversion),
         # the points outside the selection being null at this stage.
         step_logger.step_start(f"Reduce spatial dimensions ({spatial_reduce})")
-        if mask_cropped is not None and not np.all(mask_cropped):
-            # E.g. the level bounds without a spatial bounding box
-            xp = dask_array if isinstance(vals, dask_array.Array) else np
-            vals = xp.where(mask_cropped, vals, np.nan)
-        reduced, counts = _reduce_space(vals, spatial_reduce, is_multi_time)
-        if not np.any(counts):
+        reduced_list, counts_list = [], []
+        for vals in vals_list:
+            if mask_cropped is not None and not np.all(mask_cropped):
+                # E.g. the level bounds without a spatial bounding box
+                xp = dask_array if isinstance(vals, dask_array.Array) else np
+                vals = xp.where(mask_cropped, vals, np.nan)
+            reduced, counts = _reduce_space(vals, spatial_reduce, is_multi_time)
+            reduced_list.append(reduced)
+            counts_list.append(counts)
+        if not any(np.any(counts) for counts in counts_list):
             raise exceptions.NoDataInSelection()
         global_props["spatial_reduce"] = {
             "method": spatial_reduce,
-            "count": counts.tolist(),
+            # Number of values reduced (per time step), per variable when
+            # several variables are extracted
+            "count": counts_list[0].tolist()
+            if len(variables) == 1
+            else {
+                var: counts.tolist()
+                for var, counts in zip(variables, counts_list, strict=True)
+            },
         }
         out = output.prepare_spatial_reduce_output(
-            variable,
-            reduced,
+            variables,
+            reduced_list,
             global_props,
-            var_props={variable: dataset[variable].attrs},
+            var_props={var: dataset[var].attrs for var in variables},
             format=format,
             geometry=_selection_geometry(config, bounding_box),
         )
@@ -781,13 +826,12 @@ def extract(
     )
     if cell_data and not is_point_list:
         step_logger.step_start("Cell to point data conversion")
-        lons, lats, levels, vals, lons_1d, lats_1d, levels_1d = (
+        lons, lats, levels, vals_list, lons_1d, lats_1d, levels_1d = (
             interpolation.cell_to_point_conversion(
                 lons,
                 lats,
                 levels,
-                vals,
-                variable,
+                vals_list,
                 mesh_type,
                 is_regular_grid,
                 is_3d=config.is_3d,
@@ -803,12 +847,12 @@ def extract(
             target_d = levels.shape[0]
         else:
             target_d = 1
-        lons, lats, levels, vals, mask_cropped = (
+        lons, lats, levels, vals_list, mask_cropped = (
             interpolation.generate_meshgrid_and_interpolate(
                 lons,
                 lats,
                 levels,
-                vals,
+                vals_list,
                 lons_1d,
                 lats_1d,
                 levels_1d,
@@ -862,23 +906,25 @@ def extract(
             # we need to do the same with lons and lats
             lons = lons.squeeze()
             lats = lats.squeeze()
-            vals = vals.squeeze()
+            vals_list = [vals.squeeze() for vals in vals_list]
             levels = levels.squeeze() if levels is not None else None
             mask_cropped = mask_cropped.squeeze()
 
         lons_cropped = lons[mask_cropped]
         lats_cropped = lats[mask_cropped]
         levels_cropped = levels[mask_cropped] if levels is not None else None
-        if is_multi_time and vals.ndim > 1:
-            vals_cropped = vals[:, mask_cropped]
-        else:
-            vals_cropped = vals[mask_cropped]
+        vals_cropped_list = [
+            vals[:, mask_cropped]
+            if is_multi_time and vals.ndim > 1
+            else vals[mask_cropped]
+            for vals in vals_list
+        ]
     else:
-        lons_cropped, lats_cropped, levels_cropped, vals_cropped = (
+        lons_cropped, lats_cropped, levels_cropped, vals_cropped_list = (
             lons,
             lats,
             levels,
-            vals,
+            vals_list,
         )
 
     if levels_cropped is None and level is not None:
@@ -887,18 +933,18 @@ def extract(
     if format == "mesh":
         step_logger.step_start("Prepare output (mesh)")
         out = output.prepare_mesh_output(
-            lons, lats, levels, vals, variable, mask_cropped, step_row, step_col
+            lons, lats, levels, vals_list, variables, mask_cropped, step_row, step_col
         )
     elif format == "raw":
         step_logger.step_start("Prepare output (raw)")
         out = output.prepare_raw_output(
-            [variable],
-            [vals_cropped],
+            variables,
+            vals_cropped_list,
             lons_cropped,
             lats_cropped,
             levels=levels_cropped,
             global_props=global_props,
-            var_props={variable: dataset[variable].attrs},
+            var_props={var: dataset[var].attrs for var in variables},
             has_time_dimension=is_multi_time,
             as_numpy=True,
         )
@@ -906,13 +952,13 @@ def extract(
         step_logger.step_start("Prepare output (GeoJSON)")
 
         out = output.prepare_geojson_output(
-            [variable],
-            [vals_cropped],
+            variables,
+            vals_cropped_list,
             lons_cropped,
             lats_cropped,
             levels=levels_cropped,
             collection_props=global_props,
-            var_props={variable: dataset[variable].attrs},
+            var_props={var: dataset[var].attrs for var in variables},
             has_time_dimension=is_multi_time,
         )
     else:

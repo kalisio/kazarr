@@ -45,7 +45,8 @@ The `extract` endpoint accepts the following query parameters:
 
 | Name                    | Description                                                                                                                                    | Optional | Default       |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | :------: | ------------- |
-| `variable`              | The variable to extract.                                                                                                                       |    ✗     |               |
+| `variable`              | The variable to extract. One of `variable` or `variables` is required.                                                                         |    ✓     |               |
+| `variables`             | Several variables to extract together (repeated parameter, e.g. `variables=u&variables=v`), see [Several variables](#several-variables).        |    ✓     |               |
 | `lon_min`               | Minimum longitude of the bounding box.                                                                                                         |    ✓     | `None`        |
 | `lat_min`               | Minimum latitude of the bounding box.                                                                                                          |    ✓     | `None`        |
 | `lon_max`               | Maximum longitude of the bounding box.                                                                                                         |    ✓     | `None`        |
@@ -59,6 +60,7 @@ The `extract` endpoint accepts the following query parameters:
 | `is_3d`                 | If True, performs a full 3D volume extraction. If False and the dataset is 3D, a vertical coordinate must be provided.                         |    ✓     | `False`       |
 | `level_min`             | Minimum vertical coordinate (altitude/depth) of the bounding box                                                                               |    ✓     | `None`        |
 | `level_max`             | Maximum vertical coordinate (altitude/depth) of the bounding box                                                                               |    ✓     | `None`        |
+| `inside_only`           | Return only the points inside the bounding box (or polygon) as a list of points (`shape`: number of points), whatever the type of grid. `false`: a regular grid returns the whole grid of the bounding box (`shape`: `[rows, columns]`) with `null` outside. Not available with `format=mesh` | ✓ | `true` (`false` with `format=mesh`) |
 | `interp_vars`           | Variables to interpolate during extraction                                                                                                     |    ✓     | `[]`          |
 | `interp_vars_method` | Method for variable/time interpolation (e.g. `linear`, `cubic`, ...). Overrides the default method (see [Interpolation defaults](#interpolation-defaults-and-precedence)) | ✓ | `linear` with `interp_time`/`interp_vars`, else `nearest` |
 | `interp_vars_params`    | Parameters for variable interpolation (e.g. `method:linear`)                                                                                   |    ✓     | `None`        |
@@ -71,6 +73,25 @@ The `extract` endpoint accepts the following query parameters:
 
 > [!IMPORTANT]
 > You may need to specify additional non-generic variables or dimensions according to your dataset. To do so, you can add query parameters with `&my_additional_variable={VALUE}`
+
+#### Several variables
+
+Variables defined on the same grid (e.g. the `u` and `v` components of the wind) can be extracted together with the repeated `variables` parameter, instead of `variable`:
+
+```
+/datasets/{dataset}/extract?variables=u&variables=v&time=2026-01-01T06:00:00&lon_min=0&lat_min=40&lon_max=10&lat_max=50
+```
+
+The selection, the coordinates and the interpolation (mesh tiles included) are computed once, and the output holds the values of each variable:
+
+- `raw`: the coordinates once, `values` and `variables` with one entry per variable (as with a single variable),
+- `geojson`: one property per variable in each feature,
+- `mesh`: the mesh once, `values` maps each variable to its values and `variables` each variable to its `bounds` (with a single variable, the output is unchanged: `values` and `bounds` at the root). A vertex is kept when at least one of the variables has a value,
+- with `spatial_reduce`: one reduced value (per time step) per variable, `spatial_reduce.count` maps each variable to its number of values.
+
+Errors:
+- `INCOMPATIBLE_VARIABLES` (400): the variables do not have the same dimensions or vertical coordinate.
+- `INVALID_QUERY_PARAMETERS` (400): both `variable` and `variables` are given.
 
 #### Time reduction (`time_reduce`)
 

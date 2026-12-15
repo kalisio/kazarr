@@ -6,9 +6,23 @@ from src import exceptions
 from src.utils.serialization import json_array
 
 
+def _bounds(values):
+    valid_numbers = values[np.isfinite(values)]
+    if valid_numbers.size == 0:
+        return {"min": None, "max": None}
+    return {"min": float(valid_numbers.min()), "max": float(valid_numbers.max())}
+
+
 def prepare_mesh_output(
-    lons, lats, levels, vals, variable, mask_cropped, step_row, step_col
+    lons, lats, levels, vals_list, variables, mask_cropped, step_row, step_col
 ):
+    """Triangulated mesh of the grid with the values of each variable of
+    `variables` (`vals_list`, in the same order) on its vertices.
+
+    With a single variable, `bounds` and `values` are those of the variable.
+    With several variables, `values` maps each variable to its values and
+    `variables` each variable to its bounds (as in the raw output). A vertex is
+    kept when at least one of the variables has a value."""
     # Imported on demand: pyvista loads VTK, ~95 MB of memory per process
     import pyvista as pv
 
@@ -18,7 +32,6 @@ def prepare_mesh_output(
     lons_flat = np.ravel(lons, order="F")
     lats_flat = np.ravel(lats, order="F")
     levels_flat = np.ravel(levels, order="F")
-    vals_flat = np.ravel(vals, order="F")
 
     grid = pv.StructuredGrid()
     grid.points = np.column_stack((lons_flat, lats_flat, levels_flat))
@@ -30,9 +43,13 @@ def prepare_mesh_output(
     else:
         grid.dimensions = [lons.shape[0], 1, 1]
 
-    grid.point_data[variable] = vals_flat
-
-    valid_mask = ~np.isnan(vals_flat)
+    # Generic array names: the names of the variables may collide with pyvista's
+    names = [f"values_{i}" for i in range(len(vals_list))]
+    valid_mask = np.zeros(lons.size, dtype=bool)
+    for name, vals in zip(names, vals_list, strict=True):
+        vals_flat = np.ravel(vals, order="F")
+        grid.point_data[name] = vals_flat
+        valid_mask |= ~np.isnan(vals_flat)
     if mask_cropped is not None:
         valid_mask &= np.ravel(mask_cropped, order="F")
 
@@ -58,24 +75,28 @@ def prepare_mesh_output(
     else:
         indices = np.array([], dtype=int)
 
-    values = tri_grid.point_data[variable]
-
-    valid_numbers = values[np.isfinite(values)]
-
-    if valid_numbers.size == 0:
-        val_min, val_max = None, None
-    else:
-        val_min, val_max = float(valid_numbers.min()), float(valid_numbers.max())
+    values = {
+        variable: tri_grid.point_data[name]
+        for variable, name in zip(variables, names, strict=True)
+    }
 
     out = {
-        "bounds": {"min": val_min, "max": val_max},
         "resolution_factor": {"row": step_row, "col": step_col},
         # Kept as numpy arrays: serialized with src.utils.serialization.dumps
         # (NaN values are written as null)
         "vertices": json_array(vertices),
         "indices": json_array(indices),
-        "values": json_array(values),
     }
+    if len(variables) == 1:
+        single = values[variables[0]]
+        out = {"bounds": _bounds(single), **out, "values": json_array(single)}
+    else:
+        out["variables"] = {
+            variable: {"bounds": _bounds(vals)} for variable, vals in values.items()
+        }
+        out["values"] = {
+            variable: json_array(vals) for variable, vals in values.items()
+        }
     return out
 
 
@@ -362,27 +383,32 @@ def prepare_geojson_output(
 
 
 def prepare_spatial_reduce_output(
-    variable,
-    reduced,
+    variables,
+    reduced_list,
     global_props,
     var_props=None,
     format="raw",
     geometry=None,
 ):
     """Output of a spatially reduced extraction: one value per time step (or a
-    single value), null where no point had a value.
+    single value) per variable of `variables` (`reduced_list`, in the same
+    order), null where no point had a value.
 
-    - raw: `values` holds the value(s), `shape` is [] or [n_times],
+    - raw: `values` holds the value(s) of each variable, `shape` is [] or [n_times],
     - geojson: a single Feature whose geometry is the selection (polygon,
       bounding box, or null for the whole grid).
     """
-    reduced = np.asarray(reduced, dtype=float)
-    values = np.where(np.isnan(reduced), None, reduced).tolist()
-    valid = reduced[~np.isnan(reduced)]
-    props = dict((var_props or {}).get(variable, {}))
-    if valid.size:
-        props["bounds"] = {"min": float(valid.min()), "max": float(valid.max())}
-    out_props = {variable: props}
+    if isinstance(variables, str):
+        variables, reduced_list = [variables], [reduced_list]
+    out_props, out_values = {}, {}
+    for variable, reduced in zip(variables, reduced_list, strict=True):
+        reduced = np.asarray(reduced, dtype=float)
+        out_values[variable] = np.where(np.isnan(reduced), None, reduced).tolist()
+        valid = reduced[~np.isnan(reduced)]
+        props = dict((var_props or {}).get(variable, {}))
+        if valid.size:
+            props["bounds"] = {"min": float(valid.min()), "max": float(valid.max())}
+        out_props[variable] = props
 
     if format == "geojson":
         return {
@@ -392,15 +418,15 @@ def prepare_spatial_reduce_output(
                 {
                     "type": "Feature",
                     "geometry": geometry,
-                    "properties": {"id": 0, variable: values},
+                    "properties": {"id": 0, **out_values},
                 }
             ],
         }
     return {
-        "shape": list(reduced.shape),
+        "shape": list(np.shape(reduced_list[0])),
         **global_props,
         "variables": out_props,
-        "values": {variable: values},
+        "values": out_values,
     }
 
 

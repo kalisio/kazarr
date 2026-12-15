@@ -12,8 +12,10 @@ from src.utils.spatial import get_cached_ckdtree
 
 
 def cell_to_point_conversion(
-    lons, lats, levels, vals, variable, mesh_type, is_regular_grid, is_3d=False
+    lons, lats, levels, vals_list, mesh_type, is_regular_grid, is_3d=False
 ):
+    """Converts the values of each variable of `vals_list` (data on the cells of
+    the grid) to values on the points of the grid, returned as a list too."""
     # Imported on demand: pyvista loads VTK, ~95 MB of memory per process
     import pyvista as pv
 
@@ -21,10 +23,16 @@ def cell_to_point_conversion(
         lons, lats, levels, "radial" if mesh_type == "radial" else "rectilinear"
     )
     temp_grid = pv.StructuredGrid(lons_points, lats_points, levels_points)
-    temp_grid.cell_data[variable] = vals.ravel(order="F")
+    # Generic array names: the names of the variables may collide with pyvista's
+    names = [f"values_{i}" for i in range(len(vals_list))]
+    for name, vals in zip(names, vals_list, strict=True):
+        temp_grid.cell_data[name] = vals.ravel(order="F")
     temp_point_grid = temp_grid.cell_data_to_point_data()
     new_shape = lons_points.shape
-    vals = temp_point_grid.point_data[variable].reshape(new_shape, order="F")
+    vals_list = [
+        temp_point_grid.point_data[name].reshape(new_shape, order="F")
+        for name in names
+    ]
     lons, lats, levels = lons_points, lats_points, levels_points
     lons_1d, lats_1d, levels_1d = None, None, None
     if is_regular_grid:
@@ -35,14 +43,60 @@ def cell_to_point_conversion(
         else:
             lons_1d = lons[0, :]
             lats_1d = lats[:, 0]
-    return lons, lats, levels, vals, lons_1d, lats_1d, levels_1d
+    return lons, lats, levels, vals_list, lons_1d, lats_1d, levels_1d
+
+
+def _interpolate_scattered(interpolate, source_values_list, **kwargs):
+    """Scattered interpolation of several variables sharing the source points.
+
+    The variables whose null values are at the same points (e.g. the u and v
+    components of the wind) are interpolated together, in one call of
+    `interpolate`: the triangulation / neighbours of the points are computed
+    once. Returns the interpolated values of each variable."""
+    results = [None] * len(source_values_list)
+    groups = {}
+    for i, vals in enumerate(source_values_list):
+        key = np.packbits(np.isfinite(np.ravel(vals))).tobytes()
+        groups.setdefault(key, []).append(i)
+    for indices in groups.values():
+        if len(indices) == 1:
+            stacked = source_values_list[indices[0]]
+        else:
+            # Variables on the last axis
+            stacked = np.stack([source_values_list[i] for i in indices], axis=-1)
+        interpolated = interpolate(source_values=stacked, **kwargs)
+        for k, i in enumerate(indices):
+            results[i] = interpolated if len(indices) == 1 else interpolated[..., k]
+    return results
+
+
+def any_finite(vals_list):
+    """Whether at least one of the variables has a value at each point."""
+    mask = np.isfinite(vals_list[0])
+    for vals in vals_list[1:]:
+        mask |= np.isfinite(vals)
+    return mask
+
+
+def _split_values(source_values, n_points):
+    """Source values as a (n_points, n_variables) array, n_variables > 1 when
+    several variables are stacked on the last axis of `source_values`."""
+    n_vars = np.size(source_values) // n_points
+    return np.reshape(source_values, (n_points, n_vars)), n_vars
+
+
+def _weighted_mean(weights, values):
+    """Weighted mean of the rows of `values` ((n,) or (n, n_variables))."""
+    if values.ndim > 1:
+        weights = weights[:, np.newaxis]
+    return np.sum(weights * values, axis=0) / np.sum(weights)
 
 
 def generate_meshgrid_and_interpolate(
     lons,
     lats,
     levels,
-    vals,
+    vals_list,
     lons_1d,
     lats_1d,
     levels_1d,
@@ -113,9 +167,10 @@ def generate_meshgrid_and_interpolate(
             ]:
                 interp_spatial_method = "linear"
             try:
+                # The variables are interpolated together, on the last axis
                 rgi = RegularGridInterpolator(
                     (lons_1d, lats_1d, levels_1d),
-                    vals,
+                    np.stack(vals_list, axis=-1),
                     bounds_error=False,
                     method=interp_spatial_method,
                     fill_value=np.nan,
@@ -123,7 +178,10 @@ def generate_meshgrid_and_interpolate(
                 pts = np.stack(
                     [xi_mesh.ravel(), yi_mesh.ravel(), zi_mesh.ravel()], axis=-1
                 )
-                interpolated_vals = rgi(pts).reshape(xi_mesh.shape)
+                interpolated = rgi(pts).reshape((*xi_mesh.shape, len(vals_list)))
+                interpolated_list = [
+                    interpolated[..., k] for k in range(len(vals_list))
+                ]
             except Exception as e:
                 raise exceptions.GenericInternalError(
                     f"3D Interpolation failed: {e!s}"
@@ -132,11 +190,12 @@ def generate_meshgrid_and_interpolate(
             # Irregular 3D grid: lat/lon/levels are all 3D arrays.
             # Use true 3D scattered interpolation on (lon, lat, level) triplets.
             try:
-                interpolated_vals = apply_spatial_interpolation_irregular_grid_3d(
+                interpolated_list = _interpolate_scattered(
+                    apply_spatial_interpolation_irregular_grid_3d,
+                    vals_list,
                     source_lons=lons.ravel(),
                     source_lats=lats.ravel(),
                     source_levels=levels.ravel(),
-                    source_values=vals.ravel(),
                     target_lon_mesh=xi_mesh,
                     target_lat_mesh=yi_mesh,
                     target_levels_mesh=zi_mesh,
@@ -150,10 +209,11 @@ def generate_meshgrid_and_interpolate(
         else:
             # Spatially irregular but Z-regular: 2D spatial interpolation per level.
             try:
-                interpolated_vals = apply_spatial_interpolation_irregular_grid(
+                interpolated_list = _interpolate_scattered(
+                    apply_spatial_interpolation_irregular_grid,
+                    vals_list,
                     source_lons=lons.ravel(),
                     source_lats=lats.ravel(),
-                    source_values=vals.ravel(),
                     target_lon_mesh=xi_mesh,
                     target_lat_mesh=yi_mesh,
                     method=interp_spatial_method,
@@ -164,8 +224,8 @@ def generate_meshgrid_and_interpolate(
                     f"3D Interpolation failed: {e!s}"
                 )
 
-        mask_cropped = np.isfinite(interpolated_vals)
-        return xi_mesh, yi_mesh, zi_mesh, interpolated_vals, mask_cropped
+        mask_cropped = any_finite(interpolated_list)
+        return xi_mesh, yi_mesh, zi_mesh, interpolated_list, mask_cropped
     else:
         xi_mesh, yi_mesh = np.meshgrid(xi, yi, indexing="ij")
 
@@ -180,23 +240,28 @@ def generate_meshgrid_and_interpolate(
             ]:
                 interp_spatial_method = "linear"
             try:
+                # The variables are interpolated together, on the last axis
                 rgi = RegularGridInterpolator(
                     (lats_1d, lons_1d),
-                    vals,
+                    np.stack(vals_list, axis=-1),
                     bounds_error=False,
                     method=interp_spatial_method,
                     fill_value=np.nan,
                 )
                 pts = np.stack([yi_mesh.ravel(), xi_mesh.ravel()], axis=-1)
-                interpolated_vals = rgi(pts).reshape(xi_mesh.shape)
+                interpolated = rgi(pts).reshape((*xi_mesh.shape, len(vals_list)))
+                interpolated_list = [
+                    interpolated[..., k] for k in range(len(vals_list))
+                ]
             except Exception as e:
                 raise exceptions.GenericInternalError(f"Interpolation failed: {e!s}")
         else:
             try:
-                interpolated_vals = apply_spatial_interpolation_irregular_grid(
+                interpolated_list = _interpolate_scattered(
+                    apply_spatial_interpolation_irregular_grid,
+                    vals_list,
                     source_lons=lons,
                     source_lats=lats,
-                    source_values=vals,
                     target_lon_mesh=xi_mesh,
                     target_lat_mesh=yi_mesh,
                     method=interp_spatial_method,
@@ -205,8 +270,8 @@ def generate_meshgrid_and_interpolate(
             except Exception as e:
                 raise exceptions.GenericInternalError(f"Interpolation failed: {e!s}")
 
-        mask_cropped = np.isfinite(interpolated_vals)
-        return xi_mesh, yi_mesh, None, interpolated_vals, mask_cropped
+        mask_cropped = any_finite(interpolated_list)
+        return xi_mesh, yi_mesh, None, interpolated_list, mask_cropped
 
 
 def extrapolate_edges_from_cell_data(
@@ -366,11 +431,14 @@ def apply_spatial_interpolation_irregular_grid_3d(
             source_levels.ravel(),
         )
     )
-    values = source_values.ravel()
+    # Several variables may be stacked on the last axis of source_values
+    values, n_vars = _split_values(source_values, points.shape[0])
 
-    valid_mask = np.isfinite(values)
+    valid_mask = np.isfinite(values).all(axis=1)
     points = points[valid_mask]
     values = values[valid_mask]
+    if n_vars == 1:
+        values = values[:, 0]
 
     if points.shape[0] < 4:
         raise exceptions.TooFewPoints()
@@ -405,7 +473,7 @@ def apply_spatial_interpolation_irregular_grid_3d(
 
         tree = get_cached_ckdtree(points)
         indices_list = tree.query_ball_point(pts_target, r=max_radius)
-        interpolated_flat = np.full(pts_target.shape[0], np.nan)
+        interpolated_flat = np.full((pts_target.shape[0], *values.shape[1:]), np.nan)
 
         for i, indices in enumerate(indices_list):
             if not indices:
@@ -417,9 +485,7 @@ def apply_spatial_interpolation_irregular_grid_3d(
                 interpolated_flat[i] = values[np.array(indices)[zero_dist][0]]
             else:
                 weights = 1.0 / (dists**power)
-                interpolated_flat[i] = np.sum(weights * values[indices]) / np.sum(
-                    weights
-                )
+                interpolated_flat[i] = _weighted_mean(weights, values[indices])
     elif method == "rbf":
         points_uniques, indices_uniques = np.unique(points, axis=0, return_index=True)
         points = points_uniques
@@ -429,7 +495,9 @@ def apply_spatial_interpolation_irregular_grid_3d(
         rbf = RBFInterpolator(points, values, kernel=kernel, smoothing=smoothing)
         interpolated_flat = rbf(pts_target)
 
-    return interpolated_flat.reshape(target_lon_mesh.shape)
+    return interpolated_flat.reshape(
+        target_lon_mesh.shape if n_vars == 1 else (*target_lon_mesh.shape, n_vars)
+    )
 
 
 def apply_spatial_interpolation_irregular_grid(
@@ -442,11 +510,14 @@ def apply_spatial_interpolation_irregular_grid(
     **kwargs,
 ):
     points = np.column_stack((source_lons.ravel(), source_lats.ravel()))
-    values = source_values.ravel()
+    # Several variables may be stacked on the last axis of source_values
+    values, n_vars = _split_values(source_values, points.shape[0])
 
-    valid_mask = np.isfinite(values)
+    valid_mask = np.isfinite(values).all(axis=1)
     points = points[valid_mask]
     values = values[valid_mask]
+    if n_vars == 1:
+        values = values[:, 0]
 
     if points.shape[0] < 4:
         raise exceptions.TooFewPoints()
@@ -472,7 +543,7 @@ def apply_spatial_interpolation_irregular_grid(
         tree = get_cached_ckdtree(points)
         indices_list = tree.query_ball_point(pts_target, r=max_radius)
 
-        interpolated_flat = np.full(pts_target.shape[0], np.nan)
+        interpolated_flat = np.full((pts_target.shape[0], *values.shape[1:]), np.nan)
 
         for i, indices in enumerate(indices_list):
             if not indices:
@@ -488,9 +559,7 @@ def apply_spatial_interpolation_irregular_grid(
                 interpolated_flat[i] = values[np.array(indices)[zero_dist][0]]
             else:
                 weights = 1.0 / (dists**power)
-                interpolated_flat[i] = np.sum(weights * values[indices]) / np.sum(
-                    weights
-                )
+                interpolated_flat[i] = _weighted_mean(weights, values[indices])
     elif method == "rbf":
         # Remove duplicate points which can cause issues for interpolation (especially for RBFInterpolator)
         # Mainly for radial meshes for seam where first and last columns are the same
@@ -509,4 +578,6 @@ def apply_spatial_interpolation_irregular_grid(
             f"Unsupported interpolation method: {method}"
         )
 
-    return interpolated_flat.reshape(target_lon_mesh.shape)
+    return interpolated_flat.reshape(
+        target_lon_mesh.shape if n_vars == 1 else (*target_lon_mesh.shape, n_vars)
+    )

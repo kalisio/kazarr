@@ -189,6 +189,16 @@ class InvalidSpatialReduce(UserInputBasedException):
         )
 
 
+class IncompatibleVariables(UserInputBasedException):
+    def __init__(self, variable, other_variable):
+        super().__init__(
+            "INCOMPATIBLE_VARIABLES",
+            f"Variables '{variable}' and '{other_variable}' cannot be extracted together: "
+            "they are not defined on the same grid (different dimensions or vertical coordinate).",
+            {"variables": [variable, other_variable]},
+        )
+
+
 class RequestCancelled(Exception):
     def __init__(self, message="Request was cancelled by the client"):
         super().__init__(message)
