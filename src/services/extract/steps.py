@@ -9,28 +9,26 @@ import numpy as np
 from src import exceptions
 from src.processing import bbox, capabilities, interpolation, output, polygon, reduction
 from src.processing.contexts import BBoxContext, TimeRange
+from src.services.common import (
+    LAT_VARIABLE_KEY,
+    LON_VARIABLE_KEY,
+    TIME_VARIABLE_KEY,
+    check_variables_exist,
+    missing_lonlat,
+    select_time,
+)
 from src.services.extract.context import ExtractContext, Selection
 from src.services.extract.grids import grid_access
 from src.services.pipeline import step
-from src.utils import serialization
 from src.utils.data import (
     dget,
     dgets,
-    get_bounded_time,
     get_level_var,
     get_required_dims_and_coords,
     get_times_in_range,
-    is_time_out_of_bounds_data,
     sel,
 )
-from src.utils.file import load_dataset as load_dataset_from_store
 from src.utils.requests import get_from_query
-
-FIXED_DIMENSIONS_KEY = "dimensions.fixed"
-FIXED_VARIABLES_KEY = "variables.fixed"
-LAT_VARIABLE_KEY = "variables.lat"
-LON_VARIABLE_KEY = "variables.lon"
-
 
 # --------------------------------------------------------------------------
 # Request and dataset
@@ -76,27 +74,19 @@ def validate_request(ctx: ExtractContext):
                 bounding_box.level_max,
             )
         )
-    ctx.selection = Selection(bounding_box, selection_polygon, inside_only)
+    ctx.bounding_box = bounding_box
+    ctx.selection = Selection(selection_polygon, inside_only)
 
 
-@step("Load dataset and config")
-def load_dataset(ctx: ExtractContext):
-    """Load the dataset, check the variables, resolve the coordinate variables
-    and the requested time."""
-    params, config, bounding_box = ctx.params, ctx.config, ctx.selection.bounding_box
-    variable = params.variable
-    ctx.dataset, ctx.dataset_config = load_dataset_from_store(params.dataset_id)
+@step(label=None)
+def resolve_variables(ctx: ExtractContext):
+    """Check the variables (all on the same grid), resolve the coordinate
+    variables and select the requested time."""
+    params, config, bounding_box = ctx.params, ctx.config, ctx.bounding_box
     dataset, dataset_config = ctx.dataset, ctx.dataset_config
-    query, names = ctx.query, ctx.vars
-
-    query.fixed_coords, query.fixed_dims = dgets(
-        dataset_config, [FIXED_VARIABLES_KEY, FIXED_DIMENSIONS_KEY], {}
-    )
+    variable, query, names = params.variable, ctx.query, ctx.vars
     query.interp_vars = config.interpolation.vars.items
-
-    not_found = [var for var in params.variables if var not in dataset]
-    if not_found:
-        raise exceptions.VariableNotFound(not_found)
+    check_variables_exist(ctx, params.variables)
 
     names.lon, names.lat = dgets(dataset_config, [LON_VARIABLE_KEY, LAT_VARIABLE_KEY])
     names.level = get_level_var(dataset, dataset_config, variable)
@@ -106,59 +96,28 @@ def load_dataset(ctx: ExtractContext):
             get_level_var(dataset, dataset_config, other_var) != names.level
         ):
             raise exceptions.IncompatibleVariables(variable, other_var)
-    missing_vars = []
     if bounding_box.has_bb_lon and names.lon is None:
         raise exceptions.MissingConfigurationElement(LON_VARIABLE_KEY)
-    if names.lon not in dataset:
-        missing_vars.append(f"lon ({names.lon})")
     if bounding_box.has_bb_lat and names.lat is None:
         raise exceptions.MissingConfigurationElement(LAT_VARIABLE_KEY)
-    if names.lat not in dataset:
-        missing_vars.append(f"lat ({names.lat})")
+    missing_vars = missing_lonlat(ctx)
 
-    names.time = dget(dataset_config, "variables.time")
+    names.time = dget(dataset_config, TIME_VARIABLE_KEY)
     if config.time_reduce is not None:
         # Time interpolation is disabled with a time reduction: the reduction
         # is computed on the dataset time steps of the range only.
         config.interpolation.vars.time = False
         query.interp_vars = [v for v in query.interp_vars if v != names.time]
-    missing_vars += _resolve_time_range(ctx)
+    time_range = get_from_query(names.time, params.time, ctx.request)
+    time_range = ctx.time.time_range = TimeRange.from_string(time_range)
+    if time_range.has_time() and names.time is not None:
+        if names.time not in dataset:
+            missing_vars.append(f"time ({names.time})")
+        else:
+            ctx.time.bounded = select_time(ctx, time_range)
 
     if len(missing_vars) > 0:
         raise exceptions.BadConfigurationVariable(missing_vars)
-
-    # Normalize longitudes if the dataset is in [0, 360] and the bbox uses negative values
-    ctx.dataset, _ = bbox.normalize_dataset_longitudes(
-        ctx.dataset, names.lon, names.lat, bbox=bounding_box
-    )
-
-
-def _resolve_time_range(ctx: ExtractContext) -> list[str]:
-    """Requested time range, bounded to the dataset. Returns the time variable
-    when missing from the dataset."""
-    dataset, time_var, query = ctx.dataset, ctx.vars.time, ctx.query
-    time_range = get_from_query(time_var, ctx.params.time, ctx.params.request)
-    time_range = ctx.time.time_range = TimeRange.from_string(time_range)
-    if not time_range.has_time() or time_var is None:
-        return []
-    if time_var not in dataset:
-        return [f"time ({time_var})"]
-    time_info = is_time_out_of_bounds_data(dataset, time_var, time_range)
-    if time_info["out_of_bounds"]:
-        raise exceptions.TimeOutOfBounds(
-            time_str=time_info["time"],
-            min_time=time_info["min_time"],
-            max_time=time_info["max_time"],
-        )
-    ctx.time.bounded = get_bounded_time(dataset, time_var, time_range)
-    time_range_indexer = ctx.time.bounded.get_indexer()
-    if time_range_indexer is not None:
-        query.fixed_coords[time_var] = time_range_indexer
-        if ctx.config.interpolation.vars.time and time_var not in query.interp_vars:
-            query.interp_vars.append(time_var)
-        # Remove "time" from request parameters to avoid confusion in later steps (case where time is a variable in the dataset)
-        ctx.params.request.query_params._dict.pop("time", None)
-    return []
 
 
 @step("Resolve time steps")
@@ -204,7 +163,7 @@ def classify_grid(ctx: ExtractContext):
     grid.is_3d = config.is_3d
     # For irregular grids the level variable is 3D and cannot be set as a
     # fixed coordinate — the custom vertical interpolation step handles it later.
-    query_level = get_from_query(level_var, ctx.params.level, ctx.params.request)
+    query_level = get_from_query(level_var, ctx.params.level, ctx.request)
     query.level = float(query_level) if query_level is not None else None
     if query.level is not None and level_var is not None and grid.has_regular_level:
         query.fixed_coords[level_var] = query.level
@@ -231,7 +190,7 @@ def classify_grid(ctx: ExtractContext):
     grid.spatial_padding = grid.spatial_params.pop("padding", 1.0)
 
     needs_padding = (
-        selection.bounding_box.has_bb
+        ctx.bounding_box.has_bb
         and config.spatial_reduce is None
         and (
             selection.polygon is None
@@ -287,7 +246,7 @@ def select_coordinates(ctx: ExtractContext):
         ctx.params.variable,
         query.fixed_coords,
         query.fixed_dims,
-        ctx.params.request,
+        ctx.request,
         interp_vars=query.interp_vars,
         optional_coords=optional_coords,
         coords_keep_dims=coords_keep_dims,
@@ -326,7 +285,7 @@ def select_coordinates(ctx: ExtractContext):
 @step("Select levels", when=lambda ctx: ctx.grid.is_3d_grid and ctx.grid.has_regular_level)
 def select_levels(ctx: ExtractContext):
     """Levels of a volume (1D level coordinate), inside the level bounds."""
-    window, bounding_box = ctx.window, ctx.selection.bounding_box
+    window, bounding_box = ctx.window, ctx.bounding_box
     levels_1d = ctx.data.levels_in.values
     if bounding_box.has_bb_level:
         window.level_min, window.level_max, levels_1d = (
@@ -407,7 +366,7 @@ def _has_irregular_level_bounds(ctx: ExtractContext) -> bool:
     return (
         grid.is_3d_grid
         and not grid.is_regular_grid
-        and ctx.selection.bounding_box.has_bb_level
+        and ctx.bounding_box.has_bb_level
         and ctx.data.levels is not None
         and grid.has_irregular_level
     )
@@ -419,7 +378,7 @@ def mask_selection(ctx: ExtractContext):
     the values outside are null (except for a mesh, or a lazy reduction:
     masked when reducing)."""
     data, selection = ctx.data, ctx.selection
-    bounding_box = selection.bounding_box
+    bounding_box = ctx.bounding_box
     lons, lats = data.lons, data.lats
 
     if bounding_box.has_bb:  # Only lat/lon
@@ -553,7 +512,7 @@ def selection_geometry(ctx: ExtractContext):
     whole grid)."""
     if ctx.config.polygon is not None:
         return ctx.config.polygon
-    bounding_box = ctx.selection.bounding_box
+    bounding_box = ctx.bounding_box
     bounds = (
         bounding_box.lon_min,
         bounding_box.lat_min,
@@ -634,7 +593,7 @@ def generate_meshgrid(ctx: ExtractContext):
             data.lons_1d,
             data.lats_1d,
             data.levels_1d,
-            ctx.selection.bounding_box,
+            ctx.bounding_box,
             target_w,
             target_h,
             target_d,
@@ -725,7 +684,7 @@ def keep_inside_selection(ctx: ExtractContext):
         # The grid changed after masking (data on cells converted to points):
         # select its new points with the longitude / latitude selection
         data.mask = lonlat_selection_mask(
-            data.lons, data.lats, selection.polygon, selection.bounding_box
+            data.lons, data.lats, selection.polygon, ctx.bounding_box
         )
 
     if (not grid.is_regular_grid or selection.inside_only) and data.mask is not None:
@@ -785,10 +744,3 @@ def prepare_output(ctx: ExtractContext):
         )
     else:
         raise exceptions.BadConfigurationVariable(f"Unsupported format: {format}")
-
-
-@step("Serialize output")
-def serialize(ctx: ExtractContext):
-    # Serialized here (in the worker thread) with orjson, which handles numpy
-    # arrays natively, rather than by FastAPI in the event loop
-    ctx.content = serialization.dumps(ctx.out)

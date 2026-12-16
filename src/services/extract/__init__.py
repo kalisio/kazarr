@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import Request
 
 from src.schemas.config import ExtractionConfig
+from src.services import common
 from src.services.extract import steps as s
 from src.services.extract.context import ExtractContext, ExtractParams
 from src.services.pipeline import Step, run_pipeline
@@ -15,7 +16,9 @@ from src.utils.logging import StepLoggerAndAborter
 # Request, dataset and selection of the grid: common to every extraction
 SELECTION_STEPS = [
     s.validate_request,
-    s.load_dataset,
+    common.load_dataset,
+    s.resolve_variables,
+    common.normalize_longitudes,
     s.resolve_time_steps,
     s.classify_grid,
     s.select_coordinates,
@@ -31,7 +34,7 @@ SELECTION_STEPS = [
 # Values reduced over the selection
 SPATIAL_REDUCE_STEPS = [
     s.reduce_space,
-    s.serialize,
+    common.serialize,
 ]
 
 # Values on the grid (mesh) or on the points of the selection (raw, GeoJSON)
@@ -42,12 +45,12 @@ GRID_OUTPUT_STEPS = [
     s.squeeze_irregular_grid,
     s.keep_inside_selection,
     s.prepare_output,
-    s.serialize,
+    common.serialize,
 ]
 
 
-def extract_pipeline(params: ExtractParams) -> list[Step[ExtractContext]]:
-    if params.config.spatial_reduce is not None:
+def extract_pipeline(ctx: ExtractContext) -> list[Step[ExtractContext]]:
+    if ctx.config.spatial_reduce is not None:
         return SELECTION_STEPS + SPATIAL_REDUCE_STEPS
     return SELECTION_STEPS + GRID_OUTPUT_STEPS
 
@@ -71,13 +74,17 @@ def extract(
     if not isinstance(config, ExtractionConfig):
         config = ExtractionConfig.model_validate(config or {})
     variables = [variables] if isinstance(variables, str) else list(variables)
-    params = ExtractParams(
-        request, dataset_id, variables, time_range, level, format, config
-    )
     log = StepLoggerAndAborter(
         "extract",
         parameters=(dataset_id, variables, time_range, level, format, config),
         cancel_event=cancel_event,
     )
-    ctx = run_pipeline(extract_pipeline(params), ExtractContext(params, log), log)
+    ctx = ExtractContext(
+        request=request,
+        dataset_id=dataset_id,
+        config=config,
+        log=log,
+        params=ExtractParams(variables, time_range, level, format),
+    )
+    run_pipeline(extract_pipeline(ctx), ctx, log)
     return ctx.content

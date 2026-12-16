@@ -31,7 +31,7 @@ def _crop_irregular(ctx: ExtractContext, lons, lats, is_regular_grid: bool):
         bbox.apply_irregular_bounding_box(
             lons,
             lats,
-            ctx.selection.bounding_box,
+            ctx.bounding_box,
             is_regular_grid,
             grid.spatial_padding,
             _index_padding(ctx),
@@ -64,7 +64,7 @@ class PointListAccess(GridAccess):
 
     def crop(self, ctx):
         ctx.window.indices = bbox.apply_point_list_bounding_box(
-            ctx.data.lons_in, ctx.data.lats_in, ctx.selection.bounding_box
+            ctx.data.lons_in, ctx.data.lats_in, ctx.bounding_box
         )
 
     def read(self, ctx, da):
@@ -101,15 +101,15 @@ class RegularGridAccess(Grid2DAccess):
     """1D longitude and latitude, on their own dimensions."""
 
     def crop_label(self, ctx):
-        if ctx.selection.bounding_box.has_bb:
+        if ctx.bounding_box.has_bb:
             return "Regular grid: apply bounding box"
         return "Unstructured grid: apply bounding box"
 
     def crop(self, ctx):
         data = ctx.data
-        if ctx.selection.bounding_box.has_bb:
+        if ctx.bounding_box.has_bb:
             ctx.window.indices = bbox.apply_regular_grid_bounding_box(
-                data.lons_in, data.lats_in, ctx.selection.bounding_box, _index_padding(ctx)
+                data.lons_in, data.lats_in, ctx.bounding_box, _index_padding(ctx)
             )
         else:
             _crop_irregular(ctx, data.lons_in, data.lats_in, True)

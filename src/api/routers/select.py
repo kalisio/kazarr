@@ -7,7 +7,7 @@ from starlette.concurrency import run_in_threadpool
 
 import src.schemas.requests as models
 from src import exceptions
-from src.services import extraction
+from src.services import free_selection as free_selection_service
 from src.utils.data import parse_query_dict
 from src.utils.requests import watch_disconnection
 
@@ -50,7 +50,7 @@ async def free_selection_data(
     watcher_task = asyncio.create_task(watch_disconnection(request, cancel_event))
     try:
         content = await run_in_threadpool(
-            extraction.free_selection,
+            free_selection_service.free_selection,
             request,
             base.dataset,
             base.variable,

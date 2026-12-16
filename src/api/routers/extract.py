@@ -9,7 +9,7 @@ from starlette.concurrency import run_in_threadpool
 import src.schemas.requests as models
 from src import exceptions
 from src.schemas.config import TimeReduceMethod
-from src.services import extraction
+from src.services import extract as extract_service
 from src.utils.data import parse_query_dict
 from src.utils.requests import watch_disconnection
 
@@ -135,7 +135,7 @@ async def _run_extract(
     watcher_task = asyncio.create_task(watch_disconnection(request, cancel_event))
     try:
         content = await run_in_threadpool(
-            extraction.extract,
+            extract_service.extract,
             request,
             base.dataset,
             _requested_variables(base),

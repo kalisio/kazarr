@@ -4,8 +4,9 @@ A step is a function `step(ctx) -> None` that reads the context and completes
 it. It is declared with the `step` decorator, which gives it:
 
 - a label, logged with its duration (a string, or a function of the context
-  when it depends on it, e.g. the type of grid). Without label, the step logs
-  its own sub-steps (e.g. one per variable);
+  when it depends on it, e.g. the type of grid). Without label, the step has
+  no entry of its own in the logs: its duration counts in the previous step,
+  or it logs its own sub-steps (e.g. one per variable);
 - an optional condition (`when`), evaluated on the context just before the
   step: the step is skipped when it is false.
 
@@ -43,8 +44,8 @@ def step(
     label: str | Callable[[Any], str] | None = None,
     when: Callable[[Any], bool] | None = None,
 ):
-    """Declare a pipeline step (label: its name in the logs, None when it logs
-    its sub-steps itself; when: condition to run it)."""
+    """Declare a pipeline step (label: its name in the logs, None for no entry
+    of its own; when: condition to run it)."""
 
     def decorator(fn):
         return Step(fn, label, when)

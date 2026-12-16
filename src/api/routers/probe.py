@@ -8,7 +8,7 @@ from starlette.concurrency import run_in_threadpool
 import src.schemas.requests as models
 from src import exceptions
 from src.schemas.requests import ProbePoint
-from src.services import extraction
+from src.services import probe as probe_service
 from src.utils.data import parse_query_dict
 from src.utils.requests import watch_disconnection
 
@@ -80,7 +80,7 @@ async def probe_data(
     watcher_task = asyncio.create_task(watch_disconnection(request, cancel_event))
     try:
         content = await run_in_threadpool(
-            extraction.probe,
+            probe_service.probe,
             request,
             base.dataset,
             variables,
@@ -160,7 +160,7 @@ async def probe_data_multi(
     watcher_task = asyncio.create_task(watch_disconnection(request, cancel_event))
     try:
         content = await run_in_threadpool(
-            extraction.probe,
+            probe_service.probe,
             request,
             base.dataset,
             variables,

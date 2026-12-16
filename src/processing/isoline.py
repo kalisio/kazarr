@@ -6,7 +6,6 @@ import contourpy
 import numpy as np
 
 from src import exceptions
-from src.utils import serialization
 
 # Maximum number of thresholds a request can produce (protects against tiny steps)
 MAX_THRESHOLDS = 1000
@@ -168,7 +167,7 @@ def generate_isolines(lon, lat, val, thresholds):
     Returns, for each threshold (in the same order), the list of its lines, each
     line being a (n, 2) numpy array of [lon, lat] points. Disconnected lines are
     kept separated. Lines are kept as numpy arrays (no conversion to Python
-    lists), to be serialized with serialize_isolines.
+    lists), serialized by orjson (see utils/serialization.py).
     """
     z = np.asarray(val, dtype=np.float64)
     invalid = ~np.isfinite(z)
@@ -225,7 +224,3 @@ def format_isoline_geojson(isolines, thresholds):
         )
     return {"type": "FeatureCollection", "features": features}
 
-
-def serialize_isolines(out) -> bytes:
-    """Serialize a formatted output (raw or geojson) to JSON bytes."""
-    return serialization.dumps(out)

@@ -1,16 +1,16 @@
 """Context shared by the steps of an extraction.
 
-It is split by concern, each part being filled by a few steps only:
+It extends the context common to the services (see common.py: request,
+dataset, `vars`, `query`, `bounding_box`, output), split by concern, each
+part being filled by a few steps only:
 
-- `params`: the request, as received (never modified by the steps);
-- `selection`: the spatial selection (bounding box, polygon);
-- `vars`: names of the coordinate variables of the dataset;
+- `params`: the extraction parameters, as received (never modified by the steps);
+- `selection`: the polygon of the selection, and whether only the points
+  inside it are returned;
 - `time`: the time selection;
-- `query`: the arguments of the selection in the dataset (`sel`);
 - `grid`: the type of grid and how it is read (see grids.py);
 - `window`: the part of the grid that is read (indices, decimation);
-- `data`: the coordinates and values, transformed by the steps;
-- `out` / `content`: the output, then its serialization.
+- `data`: the coordinates and values, transformed by the steps.
 """
 
 from dataclasses import dataclass, field
@@ -18,11 +18,9 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import xarray as xr
-from fastapi import Request
 
-from src.processing.contexts import BBoxContext, GridIndices, TimeRange
-from src.schemas.config import ExtractionConfig
-from src.utils.logging import StepLoggerAndAborter
+from src.processing.contexts import GridIndices, TimeRange
+from src.services.common import ServiceContext
 
 if TYPE_CHECKING:
     from src.services.extract.grids import GridAccess
@@ -30,15 +28,12 @@ if TYPE_CHECKING:
 
 @dataclass
 class ExtractParams:
-    """The extraction request, as received."""
+    """The extraction parameters, as received."""
 
-    request: Request
-    dataset_id: str
     variables: list[str]
     time: str | None
     level: float | None
     format: str
-    config: ExtractionConfig
 
     @property
     def variable(self) -> str:
@@ -49,19 +44,10 @@ class ExtractParams:
 
 @dataclass
 class Selection:
-    bounding_box: BBoxContext
     # Parsed polygon (its bounds being the bounding box), or None
     polygon: Any = None
     # Only the points inside the selection are returned (else the whole window)
     inside_only: bool = True
-
-
-@dataclass
-class DatasetVars:
-    lon: str | None = None
-    lat: str | None = None
-    level: str | None = None
-    time: str | None = None
 
 
 @dataclass
@@ -75,21 +61,6 @@ class TimeSelection:
     is_multi_time: bool = False
     # Time steps used by the time reduction
     reduce_times: list | None = None
-
-
-@dataclass
-class Query:
-    """Arguments of the selection of a variable in the dataset (see `sel`)."""
-
-    fixed_coords: dict = field(default_factory=dict)
-    fixed_dims: dict = field(default_factory=dict)
-    interp_vars: list[str] = field(default_factory=list)
-    # The level, interpolated with the spatial method (None: no level)
-    spatial_interp_vars: list[str] | None = None
-    interp_methods: dict[str, str] = field(default_factory=dict)
-    interp_params: dict = field(default_factory=dict)
-    # Requested level (None: every level, or no level)
-    level: float | None = None
 
 
 @dataclass
@@ -160,26 +131,15 @@ class Fields:
     mask: np.ndarray | None = None
 
 
-@dataclass
-class ExtractContext:
+@dataclass(kw_only=True)
+class ExtractContext(ServiceContext):
     params: ExtractParams
-    log: StepLoggerAndAborter
-    selection: Selection | None = None
-    dataset: xr.Dataset | None = None
-    dataset_config: dict = field(default_factory=dict)
-    vars: DatasetVars = field(default_factory=DatasetVars)
+    selection: Selection = field(default_factory=Selection)
     time: TimeSelection = field(default_factory=TimeSelection)
-    query: Query = field(default_factory=Query)
     grid: GridShape = field(default_factory=GridShape)
     window: Window = field(default_factory=Window)
     data: Fields = field(default_factory=Fields)
     global_props: dict = field(default_factory=dict)
-    out: Any = None
-    content: bytes | None = None
-
-    @property
-    def config(self) -> ExtractionConfig:
-        return self.params.config
 
     @property
     def lazy_reduce(self) -> bool:
