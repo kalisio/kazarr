@@ -21,8 +21,8 @@ import utils
 from src import exceptions
 from src.processing import bbox as bbox_module
 from src.processing import polygon as poly
+from src.processing import reduction
 from src.schemas.config import ExtractionConfig
-from src.services import extraction
 
 TMP_FOLDER = os.environ.get("TEST_TMP_FOLDER", "test/tests_tmp")
 
@@ -145,8 +145,8 @@ class TestReduceSpace:
         vals = np.random.default_rng(0).random((3, 20, 30))
         vals[0, 5:, :] = np.nan
         vals[1] = np.nan
-        expected, expected_counts = extraction._reduce_space(vals, method, True)
-        reduced, counts = extraction._reduce_space(
+        expected, expected_counts = reduction.reduce_space(vals, method, True)
+        reduced, counts = reduction.reduce_space(
             dask_array.from_array(vals, chunks=(1, 7, 11)), method, True
         )
         np.testing.assert_allclose(reduced, expected)
@@ -159,13 +159,13 @@ class TestReduceSpace:
 def spy_reduce_space(monkeypatch):
     """Records the type of the values given to the spatial reduction."""
     calls = []
-    original = extraction._reduce_space
+    original = reduction.reduce_space
 
     def spy(vals, *args):
         calls.append(type(vals))
         return original(vals, *args)
 
-    monkeypatch.setattr(extraction, "_reduce_space", spy)
+    monkeypatch.setattr(reduction, "reduce_space", spy)
     return calls
 
 
