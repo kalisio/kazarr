@@ -414,14 +414,14 @@ The `metadata` endpoint returns them for every dataset:
     "extract": {"methods": ["nearest", "linear", "cubic", "idw", "rbf"], "default": "nearest", "interp_spatial_default": "linear"},
     "extract_volume": {"methods": ["nearest", "linear", "idw", "rbf"], "default": "nearest", "interp_spatial_default": "linear"}
   },
-  "vars": ["linear", "nearest", "zero", "slinear", "..."]
+  "vars": {"methods": ["linear", "nearest", "zero", "slinear", "..."], "default": "nearest", "interp_default": "linear"}
 }
 ```
 
 - `grid.type`: `regular`, `structured` (structured irregular grid), `point_list` or `unstructured`; `grid.polar`: whether `polar_bilinear` is available; `grid.levels`: `none`, `regular` (1D level coordinate) or `irregular` (levels defined on the grid nodes).
 - `probe_at_level` and `extract_volume` (`is_3d=true` without a level) are only given for datasets with levels.
 - `default`: the method used without `interp_spatial` nor `interp_spatial_method`; `interp_spatial_default`: the method used with `interp_spatial=true`.
-- `vars`: the methods of `interp_vars_method` (time and variables interpolation), available on every dataset.
+- `vars`: the methods of `interp_vars_method` (time and variables interpolation), available on every dataset; `default`: the method used without `interp_time`, `interp_vars` nor `interp_vars_method`; `interp_default`: the method used with `interp_time` or `interp_vars` and no `interp_vars_method`.
 - Datasets with several level variables report the most constraining one (levels on the grid nodes if any).
 
 ### Strict mode (point lists)

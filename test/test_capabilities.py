@@ -198,7 +198,10 @@ class TestCapabilities:
         ]
         assert spatial["extract"]["methods"] == ["nearest", "linear", "cubic"]
         assert spatial["extract_volume"]["methods"] == ["nearest", "linear", "cubic"]
-        assert "linear" in data["interpolation"]["vars"]
+        vars_ = data["interpolation"]["vars"]
+        assert "linear" in vars_["methods"]
+        assert vars_["default"] == "nearest"
+        assert vars_["interp_default"] == "linear"
 
     def test_metadata_structured_irregular_levels(self, client: TestClient):
         data = metadata(client, STRUCTURED)

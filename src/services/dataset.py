@@ -3,6 +3,7 @@ from typing import Any, get_args
 import numpy as np
 
 from src.processing import capabilities
+from src.schemas.config import DEFAULT_INTERPOLATION_METHOD
 from src.schemas.requests import VarsInterpolationMethod
 from src.utils.data import dget, dgets, get_dataset_level_vars
 from src.utils.file import get_dataset_id, load_dataset, load_datasets
@@ -90,7 +91,11 @@ def dataset_metadata(dataset_id: str) -> dict[str, Any]:
         )
         interpolation = {
             "spatial": capabilities.interpolation_capabilities(grid),
-            "vars": list(get_args(VarsInterpolationMethod)),
+            "vars": {
+                "methods": list(get_args(VarsInterpolationMethod)),
+                "default": capabilities.NEAREST_METHOD,
+                "interp_default": DEFAULT_INTERPOLATION_METHOD,
+            },
         }
 
     return {
