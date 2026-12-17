@@ -107,7 +107,7 @@ def spatial_methods(
     irregular_levels = grid.levels == IRREGULAR_LEVELS
     if operation == PROBE:
         if grid.type == REGULAR_GRID:
-            return [NEAREST_METHOD, LINEAR_METHOD]
+            return [NEAREST_METHOD, LINEAR_METHOD, BARYCENTRIC_METHOD]
         if grid.type == STRUCTURED_GRID and not (at_level and irregular_levels):
             # Cells are only defined in the horizontal grid: levels defined on
             # the grid nodes can only be interpolated with IDW.

@@ -611,3 +611,73 @@ def get_cached_structured_grid_geometry(
         _grid_geometry_cache.pop(next(iter(_grid_geometry_cache)), None)
     _grid_geometry_cache[cache_key] = geometry
     return geometry
+
+
+def _regular_axis_cells(
+    coords: np.ndarray, targets: np.ndarray, period: float | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cell of every target along a 1D axis of a regular grid.
+
+    Returns the lower and higher indices of the 2 nodes of the cell, and the
+    position of the target from the node of lower index to the other one, in
+    [0, 1]. The axis may be in any order (e.g. decreasing latitudes). With
+    `period` (e.g. 360 for longitudes), an axis covering the full circle
+    connects its last node to its first one. Targets outside the axis are
+    clamped to its first or last node: they are flagged outside separately.
+    """
+    coords = np.asarray(coords, dtype=float).ravel()
+    targets = np.asarray(targets, dtype=float)
+    order = np.argsort(coords, kind="stable")
+    c = coords[order]
+    if c.size < 2:
+        zeros = np.zeros(targets.shape, dtype=int)
+        return zeros, zeros, np.zeros(targets.shape)
+    if period is not None:
+        step = float(np.median(np.diff(c)))
+        if (c[-1] - c[0]) + step >= period * (1 - 1e-9):
+            c = np.append(c, c[0] + period)
+            order = np.append(order, order[0])
+            targets = c[0] + np.mod(targets - c[0], period)
+    position = np.interp(targets, c, np.arange(c.size))
+    k = np.clip(np.floor(position).astype(int), 0, c.size - 2)
+    f = np.clip(position - k, 0.0, 1.0)
+    node_a, node_b = order[k], order[k + 1]
+    swap = node_b < node_a
+    low = np.where(swap, node_b, node_a)
+    high = np.where(swap, node_a, node_b)
+    return low, high, np.where(swap, 1.0 - f, f)
+
+
+def regular_grid_triangle_stencil(
+    lon_values: np.ndarray,
+    lat_values: np.ndarray,
+    lons: np.ndarray,
+    lats: np.ndarray,
+    lon_period: float | None = 360.0,
+) -> CellStencil:
+    """Barycentric weights of probes in the triangles of a regular grid.
+
+    Every cell is split along the diagonal joining its node of lower
+    longitude and latitude indices to its node of higher ones, as in the
+    meshes (pyvista), whatever the order of the axes. The weights are those of
+    the lon/lat plane, as the linear interpolation of regular grids.
+    Returns the (longitude, latitude) indices of the 3 nodes of the triangle of
+    every probe and their weights. Probes outside the grid are not flagged.
+    """
+    i0, i1, s = _regular_axis_cells(lon_values, lons, lon_period)
+    j0, j1, t = _regular_axis_cells(lat_values, lats)
+    # Triangle (i0, j0), (i1, j0), (i1, j1) below the diagonal (s >= t),
+    # (i0, j0), (i0, j1), (i1, j1) above it
+    below = (s >= t)[:, np.newaxis]
+    lon_idx = np.where(below, np.stack([i0, i1, i1], 1), np.stack([i0, i0, i1], 1))
+    lat_idx = np.where(below, np.stack([j0, j0, j1], 1), np.stack([j0, j1, j1], 1))
+    weights = np.where(
+        below,
+        np.stack([1.0 - s, s - t, t], 1),
+        np.stack([1.0 - t, t - s, s], 1),
+    )
+    return CellStencil(
+        indices=(lon_idx, lat_idx),
+        weights=weights,
+        outside=np.zeros(len(weights), dtype=bool),
+    )

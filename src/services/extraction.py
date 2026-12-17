@@ -41,6 +41,7 @@ from src.utils.spatial import (
     get_cached_structured_grid_geometry,
     lonlat_to_sphere_points,
     lonlat_to_xyz,
+    regular_grid_triangle_stencil,
 )
 
 FIXED_DIMENSIONS_KEY = "dimensions.fixed"
@@ -1337,6 +1338,12 @@ def probe(
         at_level=with_level,
     )
 
+    # Barycentric interpolation on regular grids: in the triangles of the
+    # grid (as in the meshes), instead of the bilinear interpolation of xarray.
+    use_regular_triangles = (
+        is_regular_grid and interp_spatial_method == capabilities.BARYCENTRIC_METHOD
+    )
+
     # Bilinear interpolation in polar coordinates: the structure of the polar
     # grid is read from the dataset metadata (set by the conversion tool).
     use_polar = interp_spatial_method == POLAR_BILINEAR_METHOD
@@ -1348,7 +1355,11 @@ def probe(
 
     if with_level and has_regular_level and interp_spatial_method != "nearest":
         spatial_interp_vars.append(level_var)
-    if is_regular_grid and interp_spatial_method != "nearest":
+    if (
+        is_regular_grid
+        and interp_spatial_method != "nearest"
+        and not use_regular_triangles
+    ):
         spatial_interp_vars.extend([lon_var, lat_var])
 
     knn_k = interp_spatial_params.get("k")
@@ -1454,8 +1465,10 @@ def probe(
         if with_level and has_regular_level:
             p_data["fixed_coords"][level_var] = level
         if is_regular_grid:
-            p_data["fixed_coords"][lon_var] = lon
-            p_data["fixed_coords"][lat_var] = point.lat
+            # Barycentric interpolation selects the nodes of the triangle instead
+            if not use_regular_triangles:
+                p_data["fixed_coords"][lon_var] = lon
+                p_data["fixed_coords"][lat_var] = point.lat
         else:
             px, py, pz = lonlat_to_xyz(lon, point.lat)
             if with_level and not has_regular_level:
@@ -1574,6 +1587,13 @@ def probe(
             data_on_cells=data_on_cells,
         )
         outside_mask = ~inside
+        if use_regular_triangles:
+            cell_stencil = regular_grid_triangle_stencil(
+                lon_values,
+                lat_values,
+                [p["lon"] for p in points_data],
+                [p["lat"] for p in points_data],
+            )
 
     # Strict mode (`interp_spatial=false`, nearest) on point lists: the point
     # of the list a probe takes its value from (its nearest point) must match
@@ -1658,12 +1678,18 @@ def probe(
             )
     elif cell_stencil is not None:
         # The corners of the cell (linear) or of the triangle (barycentric) act
-        # as the neighbors of IDW, with their interpolation weights.
+        # as the neighbors of IDW, with their interpolation weights. On regular
+        # grids, the indices are those of the longitude and latitude axes.
+        stencil_dims = (
+            (longitudes.dims[0], latitudes.dims[0])
+            if is_regular_grid
+            else longitudes.dims
+        )
         for i in range(len(points_data)):
             points_data[i]["spatial_indexers"] = {
                 dim: xr.DataArray(dim_indices[i], dims=["neighbor"])
                 for dim, dim_indices in zip(
-                    longitudes.dims, cell_stencil.indices, strict=True
+                    stencil_dims, cell_stencil.indices, strict=True
                 )
             }
             points_data[i]["weights_da"] = xr.DataArray(
@@ -1853,6 +1879,12 @@ def probe(
         optional_dims=optional_dims,
         as_dims=config.as_dims or [],
     )
+    if use_regular_triangles:
+        # The nodes of the triangles are selected by their indices: the
+        # longitude and latitude of the request must not be selected again.
+        for coord in (lon_var, lat_var):
+            fixed_coords.pop(coord, None)
+            fixed_dims.pop(coord, None)
     step_logger.step_start("Extract variable values at probe locations")
     lats, lons, levels = [], [], []
     # `times` is filled in below, one entry per flattened (point, time)
@@ -2000,10 +2032,14 @@ def probe(
         interp_vars_pt = interp_vars
     data = []
     for var in variables:
-        if not is_regular_grid and interp_spatial_method != "nearest":
-            # For IDW on unstructured grid: filter base dimensions then multiply by spatial indexers
+        if (
+            not is_regular_grid and interp_spatial_method != "nearest"
+        ) or use_regular_triangles:
+            # Weighted neighbors (IDW, cells, triangles): filter base dimensions
+            # then multiply by spatial indexers
+            spatial_dims = set(longitudes.dims) | set(latitudes.dims)
             base_fixed_dims = {
-                k: v for k, v in batch_fixed_dims.items() if k not in longitudes.dims
+                k: v for k, v in batch_fixed_dims.items() if k not in spatial_dims
             }
             # The neighbor nodes of every probe are selected first, so that
             # the other coordinates (e.g. the level or the time) are only

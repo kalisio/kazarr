@@ -187,11 +187,15 @@ class TestCapabilities:
         assert data["grid"] == {"type": "regular", "polar": False, "levels": "regular"}
         spatial = data["interpolation"]["spatial"]
         assert spatial["probe"] == {
-            "methods": ["nearest", "linear"],
+            "methods": ["nearest", "linear", "barycentric"],
             "default": "nearest",
             "interp_spatial_default": "linear",
         }
-        assert spatial["probe_at_level"]["methods"] == ["nearest", "linear"]
+        assert spatial["probe_at_level"]["methods"] == [
+            "nearest",
+            "linear",
+            "barycentric",
+        ]
         assert spatial["extract"]["methods"] == ["nearest", "linear", "cubic"]
         assert spatial["extract_volume"]["methods"] == ["nearest", "linear", "cubic"]
         assert "linear" in data["interpolation"]["vars"]
