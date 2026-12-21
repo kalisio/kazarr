@@ -485,6 +485,77 @@ def _sel_pointwise_linear(
     return result.assign_coords({var: fixed_coords[var] for var in fixed_coords})
 
 
+def _narrow_scalar_linear(
+    dataset,
+    variable,
+    fixed_coords,
+    interp_vars,
+    interp_method,
+    interp_methods,
+    interp_config,
+):
+    """Keep only the grid nodes needed by the linear interpolation of scalars.
+
+    Before interpolating, xarray keeps a window of 4 nodes around the target
+    (from 2 before to 1 after its nearest node, see xarray's _localize), and
+    reads them all even when the target is exactly on a node. When each node
+    is its own chunk (e.g. one level per chunk), that is 4 chunks to read and
+    decompress where 1 or 2 are enough. For each scalar target of a linear
+    interpolation along a dimension of the variable:
+      - exactly on a node: that node is selected and the interpolation along
+        this dimension is skipped (the interpolated value is the node value);
+      - between two nodes: only these two nodes are kept for the interpolation.
+    Targets outside the coordinates are left to the interpolation (NaN).
+    Returns the dataset, fixed coordinates and interpolated variables to use.
+    """
+    if interp_config or variable not in dataset:
+        return dataset, fixed_coords, interp_vars
+    variable_dims = dataset[variable].dims
+    fixed_coords = dict(fixed_coords)
+    remaining_interp_vars = list(interp_vars)
+    for var in interp_vars:
+        value = fixed_coords.get(var)
+        if (
+            value is None
+            or isinstance(value, (slice, xr.DataArray))
+            or np.ndim(value) != 0
+            or interp_methods.get(var, interp_method) != "linear"
+            # The interpolated variables that are 1-D coordinates were swapped
+            # to dimensions by sel()
+            or var not in dataset.dims
+            or var not in variable_dims
+        ):
+            continue
+        coord = _coord_as_float(dataset[var].values)
+        target = _coord_as_float(np.atleast_1d(value))
+        if coord is None or target is None or coord.size < 2 or np.isnan(coord).any():
+            continue
+        target = target[0]
+        # Exact match in the coordinate's own type (sel() converted the target
+        # to it): as float64 nanoseconds, datetimes less than 256 ns apart
+        # would be equal. No tolerance: when the target is not exactly a node,
+        # interpolating between its two neighbors gives the expected value.
+        exact = np.flatnonzero(dataset[var].values == np.asarray(value))
+        if exact.size == 1:
+            dataset = dataset.isel({var: int(exact[0])})
+            del fixed_coords[var]
+            remaining_interp_vars.remove(var)
+            continue
+        if np.all(np.diff(coord) > 0):
+            lower = np.searchsorted(coord, target, side="right") - 1
+            nodes = (lower, lower + 1)
+        elif np.all(np.diff(coord) < 0):
+            reversed_coord = coord[::-1]
+            lower = np.searchsorted(reversed_coord, target, side="right") - 1
+            nodes = (coord.size - 2 - lower, coord.size - 1 - lower)
+        else:
+            continue
+        if np.isnan(target) or not (0 <= lower < coord.size - 1):
+            continue  # Outside the coordinates
+        dataset = dataset.isel({var: slice(nodes[0], nodes[1] + 1)})
+    return dataset, fixed_coords, remaining_interp_vars
+
+
 def sel(
     dataset,
     variable,
@@ -541,6 +612,18 @@ def sel(
     )
     if fast_result is not None:
         return fast_result
+
+    # Scalar linear interpolation (e.g. a level of an extract): only the grid
+    # nodes it needs are kept, instead of the window read by xarray
+    dataset, fixed_coords, interp_vars = _narrow_scalar_linear(
+        dataset,
+        variable,
+        fixed_coords,
+        interp_vars,
+        interp_method,
+        interp_methods,
+        interp_config,
+    )
 
     # Only monotonic variables can be used with sel(method='nearest')
     # so we need to separate variables
