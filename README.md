@@ -123,6 +123,33 @@ Errors:
 - `TIME_REDUCE_REQUIRES_TIME_RANGE` (400): `time` is missing or is a single value.
 - `TIME_REDUCE_NOT_ENOUGH_STEPS` (400): the range resolves to less than 2 distinct time steps (`delta`) or to none (other methods).
 
+### /datasets/{dataset}/extract (POST)
+
+Same as the GET endpoint (same query parameters), restricted to the grid points inside a polygon, or on its boundary. The body holds the GeoJSON `polygon`, which can be:
+
+- a `Polygon` or `MultiPolygon` geometry (holes allowed),
+- a `Feature` holding one,
+- a `FeatureCollection` of such features. They may share borders or overlap (e.g. neighbouring municipalities): the points inside at least one of them are selected, each point once.
+
+```json
+{
+  "polygon": {
+    "type": "FeatureCollection",
+    "features": [
+      { "type": "Feature", "geometry": { "type": "Polygon", "coordinates": [[[1.0, 43.0], [2.0, 43.0], [2.0, 44.0], [1.0, 44.0], [1.0, 43.0]]] } },
+      { "type": "Feature", "geometry": { "type": "Polygon", "coordinates": [[[2.0, 43.0], [3.0, 43.0], [3.0, 44.0], [2.0, 44.0], [2.0, 43.0]]] } }
+    ]
+  }
+}
+```
+
+The features are selected as a whole: the output does not tell which feature a point belongs to, and `spatial_reduce` returns a single value for all of them.
+
+Errors:
+- `INVALID_POLYGON` (400): unsupported or invalid geometry (e.g. self-intersection), or empty collection. For a feature of a collection, `payload.feature_index` is its index.
+- `POLYGON_WITH_BOUNDING_BOX` (400): `lon_min`, `lat_min`, `lon_max` or `lat_max` is also given.
+- `NO_DATA_IN_SELECTION` (400): no grid point is inside the polygon, e.g. when it is smaller than a grid cell.
+
 ### /datasets/{dataset}/probe (GET)
 
 Retrieves the values of specified variables at a specific geographical location (point query).

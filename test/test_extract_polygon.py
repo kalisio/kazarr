@@ -1,6 +1,6 @@
 """
 test_extract_polygon.py — Extraction of the grid points inside a polygon
-(POST /datasets/{dataset}/extract with a GeoJSON Polygon / MultiPolygon).
+(POST /datasets/{dataset}/extract with a GeoJSON Polygon / MultiPolygon / FeatureCollection).
 
 - Unit tests of the polygon helpers (validation, holes, longitude conventions).
 - Regular grid: the grid is kept, the points outside the polygon are null.
@@ -12,6 +12,7 @@ import os
 import dask.array as dask_array
 import numpy as np
 import pytest
+import shapely
 from fastapi.testclient import TestClient
 from test_barycentric import DATASET_NAME as CURVILINEAR_NAME
 from test_barycentric import TIMES as CURVILINEAR_TIMES
@@ -50,6 +51,16 @@ def square(lon_min, lat_min, lon_max, lat_max):
 
 def polygon(*rings):
     return {"type": "Polygon", "coordinates": list(rings)}
+
+
+def collection(*geometries):
+    return {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"name": str(i)}, "geometry": g}
+            for i, g in enumerate(geometries)
+        ],
+    }
 
 
 def non_null(values):
@@ -136,6 +147,64 @@ class TestPolygonHelpers:
         assert "polygon='Polygon(1 ring, 5 vertices)'" in repr(
             ExtractionConfig(polygon={"type": "Polygon", "coordinates": [square]})
         )
+
+
+    def test_feature_collection_is_the_union_of_its_features(self):
+        """Shared border and overlap: invalid in a MultiPolygon, not here."""
+        parts = [square(0, 0, 2, 2), square(2, 0, 4, 2), square(3, 0, 6, 2)]
+        with pytest.raises(exceptions.InvalidPolygon):
+            poly.parse_polygon({"type": "MultiPolygon", "coordinates": [[p] for p in parts]})
+        geom = poly.parse_polygon(collection(*(polygon(p) for p in parts)))
+        # inside the first, on the shared border, in the overlap, in the last, outside
+        lons = np.array([1.0, 2.0, 3.5, 5.0, 7.0])
+        np.testing.assert_array_equal(
+            poly.polygon_mask(geom, lons, np.ones(5)), [True, True, True, True, False]
+        )
+
+    def test_feature_collection_mask_matches_the_merged_polygons(self):
+        """On a 2D grid with NaN coordinates and the other longitude convention."""
+        rng = np.random.default_rng(0)
+        west, south = rng.uniform(-8, 6, 40), rng.uniform(40, 48, 40)
+        geoms = poly.parse_polygon(
+            collection(
+                *(
+                    polygon([[w, s], [w + 2, s + 0.5], [w + 1, s + 2], [w, s]])
+                    for w, s in zip(west, south, strict=True)
+                )
+            )
+        )
+        lons, lats = np.meshgrid(np.linspace(-10, 10, 90), np.linspace(39, 51, 70))
+        merged = shapely.union_all(geoms)
+        expected = shapely.intersects_xy(merged, lons, lats)
+        lons, lats = np.mod(lons, 360), lats.copy()
+        lons[3, 4], lats[30, 40] = np.nan, np.nan
+        expected[3, 4], expected[30, 40] = False, False
+        assert 0 < expected.sum() < expected.size
+        np.testing.assert_array_equal(poly.polygon_mask(geoms, lons, lats), expected)
+
+    @pytest.mark.parametrize("overlap", [0, 0.5])
+    def test_merged_geojson(self, overlap):
+        geoms = poly.parse_polygon(
+            collection(polygon(square(0, 0, 2 + overlap, 2)), polygon(square(2, 0, 4, 2)))
+        )
+        merged = shapely.geometry.shape(poly.merged_geojson(geoms))
+        assert merged.is_valid
+        assert merged.equals(shapely.box(0, 0, 4, 2))
+
+    def test_invalid_feature_is_located(self):
+        bowtie = polygon([[0, 0], [1, 1], [1, 0], [0, 1], [0, 0]])
+        with pytest.raises(exceptions.InvalidPolygon) as error:
+            poly.parse_polygon(collection(polygon(square(0, 0, 1, 1)), bowtie))
+        assert error.value.payload == {"feature_index": 1}
+
+    def test_config_repr_summarizes_the_collection(self):
+        config = ExtractionConfig(
+            polygon=collection(
+                polygon(square(0, 0, 9, 9), square(4, 4, 6, 6)),
+                {"type": "MultiPolygon", "coordinates": [[square(20, 0, 21, 1)]]},
+            )
+        )
+        assert "polygon='FeatureCollection(2 features, 3 rings, 15 vertices)'" in repr(config)
 
 
 class TestReduceSpace:
@@ -295,6 +364,70 @@ class TestExtractPolygonRegularGrid:
         response = self.extract(client, body)
         assert response.status_code == 200
         assert len(non_null(response.json()["values"]["Value"])) == 9
+
+    # Two squares sharing the lon = 10.4 border, which goes through grid
+    # points: 3 x 3 points in each, 3 of them common to both
+    NEIGHBOURS = (
+        polygon(square(10.15, 45.25, 10.4, 45.55)),
+        polygon(square(10.4, 45.25, 10.65, 45.55)),
+    )
+
+    @pytest.mark.parametrize("fmt", ["raw", "geojson"])
+    def test_feature_collection(self, client: TestClient, fmt):
+        """Same output as the merged square: no point is lost nor duplicated."""
+        query = f"variable=Value&time=2026-01-02&format={fmt}"
+        response = self.extract(client, {"polygon": collection(*self.NEIGHBOURS)}, query=query)
+        assert response.status_code == 200
+        merged = {"polygon": polygon(square(10.15, 45.25, 10.65, 45.55))}
+        assert response.json() == self.extract(client, merged, query=query).json()
+
+    def test_feature_collection_disjoint(self, client: TestClient):
+        body = {
+            "polygon": collection(
+                polygon(square(10.15, 45.15, 10.35, 45.35)),
+                polygon(square(11.15, 45.65, 11.35, 45.85)),
+            )
+        }
+        response = self.extract(client, body)
+        assert response.status_code == 200
+        assert response.json()["shape"] == [8]
+
+    def test_feature_collection_spatial_reduce(self, client: TestClient):
+        """A single value over the union: the common points count once."""
+        body = {"polygon": collection(*self.NEIGHBOURS)}
+        values = self.extract(client, body).json()["values"]["Value"]
+        query = "variable=Value&time=2026-01-02&spatial_reduce=sum&format=geojson"
+        response = self.extract(client, body, query=query)
+        assert response.status_code == 200
+        data = response.json()
+        [feature] = data["features"]
+        assert feature["properties"]["Value"] == pytest.approx(sum(values))
+        assert feature["geometry"]["type"] == "Polygon"
+        assert poly.polygon_bbox(poly.parse_polygon(feature["geometry"])) == (10.15, 45.25, 10.65, 45.55)
+
+    @pytest.mark.parametrize(
+        ("body", "payload"),
+        [
+            ({"type": "FeatureCollection"}, None),
+            (collection(), None),
+            (collection(polygon(square(10, 45, 11, 46)), None), {"feature_index": 1}),
+            (collection({"type": "Point", "coordinates": [10, 45]}), {"feature_index": 0}),
+            (
+                {"type": "FeatureCollection", "features": [polygon(square(10, 45, 11, 46))]},
+                {"feature_index": 0},
+            ),
+            (
+                collection(polygon([[10, 45], [11, 46], [11, 45], [10, 46], [10, 45]])),
+                {"feature_index": 0},
+            ),
+        ],
+    )
+    def test_invalid_feature_collection(self, client: TestClient, body, payload):
+        response = self.extract(client, {"polygon": body})
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert detail["error_code"] == "INVALID_POLYGON"
+        assert detail.get("payload") == payload
 
     def test_polygon_in_other_longitude_convention(self, client: TestClient):
         response = self.extract(

@@ -319,21 +319,42 @@ class MultiProbeBody(BaseModel):
 
 class ExtractPolygonBody(BaseModel):
     """Body of the polygon extraction: `polygon` is a GeoJSON Polygon or
-    MultiPolygon geometry (holes allowed), or a Feature holding one."""
+    MultiPolygon geometry (holes allowed), a Feature holding one, or a
+    FeatureCollection of such features (e.g. neighbouring municipalities)."""
 
     polygon: dict
 
     @model_validator(mode="after")
     def resolve_geometry(self) -> "ExtractPolygonBody":
-        polygon = self.polygon
-        if polygon.get("type") == "Feature":
-            polygon = polygon.get("geometry")
-            if not isinstance(polygon, dict):
-                raise InvalidPolygon("the Feature has no geometry.")
-        if polygon.get("type") not in ("Polygon", "MultiPolygon"):
-            raise InvalidPolygon(
-                "'polygon' must be a GeoJSON Polygon or MultiPolygon geometry, "
-                f"or a Feature holding one (got '{polygon.get('type')}')."
-            )
-        self.polygon = {"type": polygon["type"], "coordinates": polygon.get("coordinates")}
+        if self.polygon.get("type") != "FeatureCollection":
+            self.polygon = _resolve_polygon(self.polygon)
+            return self
+
+        features = self.polygon.get("features")
+        if not isinstance(features, list) or not features:
+            raise InvalidPolygon("the FeatureCollection has no features.")
+        resolved = []
+        for index, feature in enumerate(features):
+            if not isinstance(feature, dict) or feature.get("type") != "Feature":
+                raise InvalidPolygon("it is not a GeoJSON Feature.", feature_index=index)
+            try:
+                geometry = _resolve_polygon(feature)
+            except InvalidPolygon as e:
+                raise InvalidPolygon(e.reason, feature_index=index) from e
+            resolved.append({"type": "Feature", "geometry": geometry})
+        self.polygon = {"type": "FeatureCollection", "features": resolved}
         return self
+
+
+def _resolve_polygon(polygon: dict) -> dict:
+    """Bare GeoJSON geometry of a Polygon, a MultiPolygon or a Feature holding one."""
+    if polygon.get("type") == "Feature":
+        polygon = polygon.get("geometry")
+        if not isinstance(polygon, dict):
+            raise InvalidPolygon("the Feature has no geometry.")
+    if polygon.get("type") not in ("Polygon", "MultiPolygon"):
+        raise InvalidPolygon(
+            "'polygon' must be a GeoJSON Polygon or MultiPolygon geometry, a Feature holding one, "
+            f"or a FeatureCollection of such features (got '{polygon.get('type')}')."
+        )
+    return {"type": polygon["type"], "coordinates": polygon.get("coordinates")}

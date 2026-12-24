@@ -179,7 +179,9 @@ async def extract_data(
     "/datasets/{dataset:path}/extract",
     summary="Get data inside a polygon",
     description="Same as GET extract, restricted to the grid points inside a polygon (or on its boundary): "
-    "the body holds `polygon`, a GeoJSON Polygon or MultiPolygon geometry (holes allowed), or a Feature holding one. "
+    "the body holds `polygon`, a GeoJSON Polygon or MultiPolygon geometry (holes allowed), a Feature holding one, "
+    "or a FeatureCollection of such features. The features of a collection may share borders or overlap (e.g. "
+    "neighbouring municipalities): the points inside at least one of them are selected, each point once. "
     "Its longitudes may be in [-180, 180] or [0, 360] whatever the convention of the dataset; a polygon crossing the "
     "antimeridian can be written with continuous longitudes (e.g. from 170 to 190) or split into a MultiPolygon. "
     "The polygon cannot be combined with the longitude / latitude bounding box, the level bounds can still be used. "

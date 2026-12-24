@@ -77,7 +77,8 @@ TimeReduceMethod = Literal["delta", "sum", "mean", "min", "max"]
 
 class ExtractionConfig(BaseModel):
     bbox: tuple[float | None, ...] | None = None
-    # GeoJSON Polygon or MultiPolygon geometry: only the points inside are kept
+    # GeoJSON Polygon or MultiPolygon geometry, or FeatureCollection of them:
+    # only the points inside (at least one of the features) are kept
     polygon: dict[str, Any] | None = None
     is_3d: bool = False
     time_reduce: TimeReduceMethod | None = None
@@ -103,7 +104,8 @@ class ExtractionConfig(BaseModel):
 
 
 def _summarize_geometry(geometry: dict[str, Any]) -> str:
-    """'<type>(<n> ring(s), <n> vertices)', e.g. 'Polygon(2 rings, 42 vertices)'."""
+    """'<type>(<n> ring(s), <n> vertices)', e.g. 'Polygon(2 rings, 42 vertices)'.
+    For a FeatureCollection, the rings and vertices of all its features."""
 
     def rings(coordinates, depth):
         # Polygon: list of rings (depth 1), MultiPolygon: list of polygons (depth 2)
@@ -114,12 +116,23 @@ def _summarize_geometry(geometry: dict[str, Any]) -> str:
         return [r for c in coordinates for r in rings(c, depth - 1)]
 
     geometry_type = geometry.get("type", "?")
-    all_rings = rings(geometry.get("coordinates"), 2 if geometry_type == "MultiPolygon" else 1)
+    if geometry_type == "FeatureCollection":
+        geometries = [feature["geometry"] for feature in geometry["features"]]
+    else:
+        geometries = [geometry]
+    all_rings = [
+        ring
+        for g in geometries
+        for ring in rings(g.get("coordinates"), 2 if g.get("type") == "MultiPolygon" else 1)
+    ]
     vertices = sum(len(r) for r in all_rings)
     summary = f"{len(all_rings)} ring{'s' if len(all_rings) != 1 else ''}, {vertices} vertices"
     if geometry_type == "MultiPolygon":
         parts = len(geometry.get("coordinates") or [])
         summary = f"{parts} part{'s' if parts != 1 else ''}, " + summary
+    elif geometry_type == "FeatureCollection":
+        count = len(geometries)
+        summary = f"{count} feature{'s' if count != 1 else ''}, " + summary
     return f"{geometry_type}({summary})"
 
 

@@ -167,8 +167,16 @@ class BadSelection(UserInputBasedException):
 
 
 class InvalidPolygon(UserInputBasedException):
-    def __init__(self, reason):
-        super().__init__("INVALID_POLYGON", f"Invalid polygon: {reason}")
+    def __init__(self, reason, feature_index=None):
+        self.reason = reason
+        if feature_index is None:
+            super().__init__("INVALID_POLYGON", f"Invalid polygon: {reason}")
+        else:
+            super().__init__(
+                "INVALID_POLYGON",
+                f"Invalid polygon (feature {feature_index} of the collection): {reason}",
+                {"feature_index": feature_index},
+            )
 
 
 class PolygonWithBoundingBox(UserInputBasedException):

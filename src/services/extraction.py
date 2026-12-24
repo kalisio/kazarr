@@ -168,11 +168,15 @@ def _reduce_space(
     return np.asarray(reduced), np.asarray(counts)
 
 
-def _selection_geometry(config: ExtractionConfig, bounding_box: BBoxContext):
+def _selection_geometry(
+    config: ExtractionConfig, selection_polygon, bounding_box: BBoxContext
+):
     """GeoJSON geometry of the selection of a spatially reduced extraction:
-    the polygon, or the bounding box when its 4 bounds are given, or None (the
-    whole grid)."""
+    the polygon (the union of the features of a collection), or the bounding
+    box when its 4 bounds are given, or None (the whole grid)."""
     if config.polygon is not None:
+        if config.polygon["type"] == "FeatureCollection":
+            return polygon.merged_geojson(selection_polygon)
         return config.polygon
     bounds = (
         bounding_box.lon_min,
@@ -269,6 +273,7 @@ def extract(
     # the polygon itself are masked once the coordinates are cropped.
     selection_polygon = None
     if config.polygon is not None:
+        step_logger.step_start("Parse polygon")
         selection_polygon = polygon.parse_polygon(config.polygon)
         bounding_box = BBoxContext.from_tuple(
             (
@@ -814,7 +819,9 @@ def extract(
             global_props,
             var_props={var: dataset[var].attrs for var in variables},
             format=format,
-            geometry=_selection_geometry(config, bounding_box),
+            geometry=_selection_geometry(
+                config, selection_polygon, bounding_box
+            ),
         )
         step_logger.step_start("Serialize output")
         content = serialization.dumps(out)

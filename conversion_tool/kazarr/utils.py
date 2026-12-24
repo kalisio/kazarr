@@ -42,7 +42,7 @@ CHUNK_SIZE_KEY = "chunk_size"
 CHUNKS_KEY = "chunks"
 # Small enough for a map (one time, one level) to read little more than what it
 # displays, large enough to keep the number of objects written to S3 low.
-DEFAULT_CHUNK_SIZE_MB = 8
+DEFAULT_CHUNK_SIZE_MB = 16
 
 logger = logging.getLogger(__name__)
 
